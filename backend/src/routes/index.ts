@@ -29,6 +29,10 @@ apiRouter.post('/conversations/:id/messages', c.replyToConversation);
 apiRouter.post('/conversations/:id/reactivate', requireAdmin, c.reactivateConversationCustomer);
 apiRouter.get('/leads', c.listLeads);
 apiRouter.get('/appointments', c.listAppointments);
+apiRouter.get('/appointments/availability', c.appointmentAvailability);
+apiRouter.post('/appointments', c.bookAppointment);
+apiRouter.post('/appointments/:id/reschedule', c.rescheduleAppointment);
+apiRouter.post('/appointments/:id/cancel', c.cancelAppointment);
 apiRouter.get('/usage', c.usage);
 
 apiRouter.get('/business-info', c.businessInfo);

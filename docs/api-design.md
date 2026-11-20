@@ -52,6 +52,10 @@ A database that is configured but failing returns an error (503), not an empty r
 | `GET /api/conversations` | Paginated conversations with last message | 200, 400, 401, 503 |
 | `GET /api/leads` | Paginated leads | 200, 400, 401, 503 |
 | `GET /api/appointments` | Paginated appointments, latest first | 200, 400, 401, 503 |
+| `GET /api/appointments/availability?serviceId&from&to` | Free start times every 15 minutes that fit the service, in a window of up to 14 days. Excludes live appointments and, when connected, Google Calendar busy times. Knows nothing about opening hours | 200, 400, 401, 404, 409, 503 |
+| `POST /api/appointments` | Staff books a confirmed appointment. Refused if it overlaps any live appointment (`SLOT_TAKEN`) or a Calendar busy time (`SLOT_BUSY_IN_CALENDAR`). Creates a Calendar event when connected. Sends no WhatsApp message | 201, 400, 401, 404, 409, 502, 503 |
+| `POST /api/appointments/:id/reschedule` | Moves a live appointment, keeping the service duration, and its Calendar event | 200, 400, 401, 404, 409, 502, 503 |
+| `POST /api/appointments/:id/cancel` | Cancels a live appointment and deletes its Calendar event | 200, 400, 401, 404, 409, 502, 503 |
 | `GET /api/usage` | Month-to-date totals from `usage_logs`. Added for the Usage & Costs page | 200, 401, 503 |
 | `GET /api/business-info` | `profile`, `entries` (policies, FAQs) and `services` | 200, 401, 503 |
 | `PUT /api/business-info/profile` | Admin. Replaces the whole profile at once. A blank optional field removes that detail | 200, 400, 401, 403, 503 |
@@ -71,6 +75,8 @@ Unknown fields are rejected. Text is trimmed.
 | --- | --- |
 | Profile | `name` (required, up to 200), `description` (up to 2000), `address` (up to 500), `phone`, `email`, `website` (http or https), `workingHours` (free text, up to 1000), `isPublished` |
 | Entry | `category` (`policy`, `faq`, `general`), `title` (up to 200), `content` (up to 5000), `isPublished` (default `false`) |
+| Booking | `serviceId` (active service), `startsAt` (ISO date-time with offset, in the future), `customerPhone` (E.164, such as `+971501234567`), `customerName` (up to 200), `notes` (up to 2000) |
+| Reschedule | `startsAt` (ISO date-time with offset, in the future) |
 | Service | `name` (required, unique, up to 120), `description`, `durationMinutes` (integer, 1 to 1440), `priceAmount` (string such as `"25.50"`, or null), `currency` (3 letters, required with a price), `isActive` (default `true`) |
 
 `isPublished` marks what the AI may use once it exists. The profile and entries are stored as `business_info` rows; profile rows use the category `profile`.
@@ -122,5 +128,4 @@ Unknown parameters are rejected.
 | `GET /api/conversations/:id/messages` | Conversation thread |
 | `POST /api/conversations/:id/handover` | Take over from or return to the AI |
 | `POST /api/leads`, `PATCH /api/leads/:id` | Lead management |
-| `GET /api/appointments/availability` | Open slots |
-| `POST /api/appointments`, `PATCH /api/appointments/:id` | Book, reschedule, cancel |
+| AI booking (Claude tools calling the appointment endpoints above) | The AI hands booking requests to staff until then |

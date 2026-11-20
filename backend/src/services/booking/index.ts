@@ -1,6 +1,9 @@
-import { query } from '../../database/pool.ts';
-import type { APPOINTMENT_STATUSES, ListQuery, Page } from '../../types/api.ts';
-import { PendingIntegrationError } from '../../types/errors.ts';
+import type { PoolClient } from 'pg';
+import { inTransaction, query } from '../../database/pool.ts';
+import type { APPOINTMENT_STATUSES, BookingInput, ListQuery, Page } from '../../types/api.ts';
+import { AppError } from '../../types/errors.ts';
+import { calendarService } from '../calendar/index.ts';
+import type { TimeRange } from '../calendar/index.ts';
 
 export type AppointmentStatus = (typeof APPOINTMENT_STATUSES)[number];
 
@@ -15,26 +18,6 @@ export interface Appointment {
   googleCalendarEventId: string | null;
 }
 
-export interface NewAppointment {
-  customerId: string;
-  serviceId: string;
-  staffId?: string;
-  startsAt: Date;
-  endsAt: Date;
-}
-
-export interface BookingService {
-  /** Implemented. */
-  list(q: ListQuery<AppointmentStatus>): Promise<Page<Appointment>>;
-  /** Implemented: confirmed or pending appointments that have not started. */
-  upcoming(limit: number): Promise<Appointment[]>;
-  /** Pending, as are the three below. */
-  checkAvailability(serviceId: string, from: Date, to: Date): Promise<{ start: Date; end: Date }[]>;
-  book(appointment: NewAppointment): Promise<Appointment>;
-  reschedule(id: string, startsAt: Date, endsAt: Date): Promise<Appointment>;
-  cancel(id: string, reason?: string): Promise<void>;
-}
-
 const SELECT = `
   SELECT a.id, c.name AS "customerName", c.phone_number AS "customerPhone", s.name AS "serviceName",
          a.starts_at AS "startsAt", a.ends_at AS "endsAt", a.status,
@@ -43,12 +26,90 @@ const SELECT = `
   JOIN customers c ON c.id = a.customer_id
   LEFT JOIN services s ON s.id = a.service_id`;
 
-const pending = async () => {
-  throw new PendingIntegrationError('Appointment booking');
-};
+const LIVE = `status IN ('pending', 'confirmed')`;
+const SLOT_STEP_MS = 15 * 60_000;
+const MAX_WINDOW_MS = 14 * 24 * 60 * 60_000;
 
-export const bookingService: BookingService = {
-  async list({ page, limit, status }) {
+/**
+ * Every booking change takes this lock, so check-then-insert cannot race (also across servers).
+ * ponytail: one global lock and one booking at a time for the whole business; per-staff capacity needs a staff picker first.
+ */
+const lockBookings = (c: PoolClient) => c.query('SELECT pg_advisory_xact_lock(3, 0)');
+
+/** Google Calendar is optional: with no connection or no Google config, bookings live in the database only. */
+const CALENDAR_ABSENT = new Set(['CALENDAR_NOT_CONNECTED', 'CALENDAR_NOT_CONFIGURED']);
+async function calendarBusy(range: TimeRange): Promise<TimeRange[] | null> {
+  try {
+    return await calendarService.listBusy(range);
+  } catch (err) {
+    if (err instanceof AppError && CALENDAR_ABSENT.has(err.code)) return null;
+    throw err;
+  }
+}
+
+/** For an appointment booked while Calendar was connected: if it has since been disconnected, the database still changes. */
+async function syncEvent(appointmentId: string, change: () => Promise<unknown>) {
+  try {
+    await change();
+  } catch (err) {
+    if (!(err instanceof AppError && CALENDAR_ABSENT.has(err.code))) throw err;
+    console.warn(`Appointment ${appointmentId}: Google Calendar is not connected, so its calendar event was not updated`);
+  }
+}
+
+const overlaps = (a: TimeRange, b: TimeRange) => a.start < b.end && b.start < a.end;
+
+async function activeService(c: PoolClient | null, serviceId: string) {
+  const sql = 'SELECT name, duration_minutes AS "durationMinutes" FROM services WHERE id = $1 AND is_active';
+  const rows = c ? (await c.query(sql, [serviceId])).rows : await query(sql, [serviceId]);
+  const service = rows[0] as { name: string; durationMinutes: number } | undefined;
+  if (!service) throw new AppError(404, 'SERVICE_NOT_FOUND', 'That service does not exist or is not active.');
+  return service;
+}
+
+function requireFuture(start: Date) {
+  if (start.getTime() <= Date.now()) throw new AppError(400, 'SLOT_IN_PAST', 'Choose a time in the future.');
+}
+
+/** Rejects a slot taken in the database (any live appointment) or busy in Google Calendar. */
+async function assertFree(c: PoolClient, slot: TimeRange, ignore?: { id: string; old: TimeRange }) {
+  const clash = await c.query(
+    `SELECT 1 FROM appointments WHERE ${LIVE} AND tstzrange(starts_at, ends_at) && tstzrange($1::timestamptz, $2::timestamptz) AND id IS DISTINCT FROM $3::uuid LIMIT 1`,
+    [slot.start, slot.end, ignore?.id ?? null],
+  );
+  if (clash.rowCount) throw new AppError(409, 'SLOT_TAKEN', 'That time overlaps another appointment.');
+  const busy = await calendarBusy(slot);
+  // ponytail: on reschedule, busy blocks inside the old slot are taken to be this appointment's own event; a different
+  // event sharing those exact minutes would be missed. Google's freeBusy cannot say which event a block belongs to.
+  const blocking = busy?.filter((b) => !(ignore && b.start >= ignore.old.start && b.end <= ignore.old.end));
+  if (blocking?.some((b) => overlaps(b, slot))) throw new AppError(409, 'SLOT_BUSY_IN_CALENDAR', 'Google Calendar shows that time as busy.');
+  return busy !== null;
+}
+
+const eventFor = (serviceName: string, customer: { name: string | null; phone: string }, slot: TimeRange, notes?: string | null) => ({
+  ...slot,
+  summary: `${serviceName}: ${customer.name ?? customer.phone}`,
+  description: [`Customer: ${customer.name ?? ''} ${customer.phone}`.trim(), notes].filter(Boolean).join('\n'),
+});
+
+async function loadLive(c: PoolClient, id: string) {
+  const { rows } = await c.query(
+    `SELECT a.id, a.status, a.starts_at AS "startsAt", a.ends_at AS "endsAt", a.notes, a.google_calendar_event_id AS "eventId",
+            s.name AS "serviceName", s.duration_minutes AS "durationMinutes", c.name AS "customerName", c.phone_number AS phone
+     FROM appointments a JOIN customers c ON c.id = a.customer_id LEFT JOIN services s ON s.id = a.service_id
+     WHERE a.id = $1`,
+    [id],
+  );
+  const row = rows[0];
+  if (!row) throw new AppError(404, 'NOT_FOUND', 'Appointment not found.');
+  if (!['pending', 'confirmed'].includes(row.status)) throw new AppError(409, 'APPOINTMENT_NOT_ACTIVE', `This appointment is ${row.status}.`);
+  return row as { id: string; startsAt: Date; endsAt: Date; notes: string | null; eventId: string | null; serviceName: string | null; durationMinutes: number | null; customerName: string | null; phone: string };
+}
+
+const fetchOne = async (id: string) => (await query<Appointment & Record<string, unknown>>(`${SELECT} WHERE a.id = $1`, [id]))[0]!;
+
+export const bookingService = {
+  async list({ page, limit, status }: ListQuery<AppointmentStatus>): Promise<Page<Appointment>> {
     const [rows, count] = await Promise.all([
       query<Appointment & Record<string, unknown>>(
         `${SELECT} WHERE ($1::text IS NULL OR a.status = $1) ORDER BY a.starts_at DESC LIMIT $2 OFFSET $3`,
@@ -61,13 +122,103 @@ export const bookingService: BookingService = {
     ]);
     return { rows, total: count[0]?.total ?? 0 };
   },
-  upcoming: (limit) =>
+
+  /** Confirmed or pending appointments that have not started. */
+  upcoming: (limit: number) =>
     query<Appointment & Record<string, unknown>>(
-      `${SELECT} WHERE a.status IN ('pending', 'confirmed') AND a.starts_at >= now() ORDER BY a.starts_at LIMIT $1`,
+      `${SELECT} WHERE a.${LIVE} AND a.starts_at >= now() ORDER BY a.starts_at LIMIT $1`,
       [limit],
     ),
-  checkAvailability: pending,
-  book: pending,
-  reschedule: pending,
-  cancel: pending,
+
+  /**
+   * Free start times (every 15 minutes) in [from, to] that fit the service. Opening hours are free text in the
+   * business profile, so staff choose a window inside opening hours; nothing here knows when the business is closed.
+   */
+  async checkAvailability(serviceId: string, from: Date, to: Date): Promise<TimeRange[]> {
+    if (to <= from || to.getTime() - from.getTime() > MAX_WINDOW_MS) {
+      throw new AppError(400, 'BAD_WINDOW', 'Choose a window that ends after it starts and spans at most 14 days.');
+    }
+    const { durationMinutes } = await activeService(null, serviceId);
+    const duration = durationMinutes * 60_000;
+    const start = new Date(Math.max(from.getTime(), Date.now()));
+    const window = { start, end: to };
+    const taken = await query<{ start: Date; end: Date }>(
+      `SELECT starts_at AS "start", ends_at AS "end" FROM appointments WHERE ${LIVE} AND tstzrange(starts_at, ends_at) && tstzrange($1::timestamptz, $2::timestamptz)`,
+      [window.start, window.end],
+    );
+    const blocked = [...taken, ...((await calendarBusy(window)) ?? [])];
+    const slots: TimeRange[] = [];
+    const first = Math.ceil(start.getTime() / SLOT_STEP_MS) * SLOT_STEP_MS;
+    for (let t = first; t + duration <= to.getTime(); t += SLOT_STEP_MS) {
+      const slot = { start: new Date(t), end: new Date(t + duration) };
+      if (!blocked.some((b) => overlaps(b, slot))) slots.push(slot);
+    }
+    return slots;
+  },
+
+  /**
+   * Saves a confirmed appointment and, when Google Calendar is connected, its event. The event is created inside the
+   * transaction and deleted again if saving fails, so a failed booking leaves nothing behind in either place.
+   */
+  async book(input: BookingInput, staffId: string): Promise<Appointment> {
+    requireFuture(input.startsAt);
+    const id = await inTransaction(async (c) => {
+      await lockBookings(c);
+      const service = await activeService(c, input.serviceId);
+      const slot = { start: input.startsAt, end: new Date(input.startsAt.getTime() + service.durationMinutes * 60_000) };
+      const useCalendar = await assertFree(c, slot);
+      const customer = (
+        await c.query<{ id: string; name: string | null }>(
+          `INSERT INTO customers (phone_number, name) VALUES ($1, $2)
+           ON CONFLICT (phone_number) DO UPDATE SET name = COALESCE(EXCLUDED.name, customers.name)
+           RETURNING id, name`,
+          [input.customerPhone, input.customerName],
+        )
+      ).rows[0]!;
+      const eventId = useCalendar
+        ? (await calendarService.createEvent(eventFor(service.name, { name: customer.name, phone: input.customerPhone }, slot, input.notes))).eventId
+        : null;
+      try {
+        const { rows } = await c.query<{ id: string }>(
+          `INSERT INTO appointments (customer_id, service_id, starts_at, ends_at, status, notes, google_calendar_event_id)
+           VALUES ($1, $2, $3, $4, 'confirmed', $5, $6) RETURNING id`,
+          [customer.id, input.serviceId, slot.start, slot.end, input.notes, eventId],
+        );
+        return rows[0]!.id;
+      } catch (err) {
+        if (eventId) await calendarService.deleteEvent(eventId).catch(() => console.error(`Booking failed and its calendar event ${eventId} could not be removed`));
+        throw err;
+      }
+    });
+    console.info(`Appointment ${id} booked by staff ${staffId}`);
+    return fetchOne(id);
+  },
+
+  /** Keeps the service's duration. The calendar event moves before the database commits; a failed move changes nothing. */
+  async reschedule(id: string, startsAt: Date, staffId: string): Promise<Appointment> {
+    requireFuture(startsAt);
+    await inTransaction(async (c) => {
+      await lockBookings(c);
+      const a = await loadLive(c, id);
+      const duration = a.durationMinutes ? a.durationMinutes * 60_000 : a.endsAt.getTime() - a.startsAt.getTime();
+      const slot = { start: startsAt, end: new Date(startsAt.getTime() + duration) };
+      await assertFree(c, slot, { id, old: { start: a.startsAt, end: a.endsAt } });
+      await c.query('UPDATE appointments SET starts_at = $2, ends_at = $3, reminder_sent_at = NULL WHERE id = $1', [id, slot.start, slot.end]);
+      if (a.eventId) await syncEvent(id, () => calendarService.updateEvent(a.eventId!, eventFor(a.serviceName ?? 'Appointment', { name: a.customerName, phone: a.phone }, slot, a.notes)));
+    });
+    console.info(`Appointment ${id} rescheduled by staff ${staffId}`);
+    return fetchOne(id);
+  },
+
+  /** Removes the calendar event (already gone counts as removed), then marks the appointment cancelled. */
+  async cancel(id: string, staffId: string): Promise<Appointment> {
+    await inTransaction(async (c) => {
+      await lockBookings(c);
+      const a = await loadLive(c, id);
+      await c.query(`UPDATE appointments SET status = 'cancelled', cancelled_at = now() WHERE id = $1`, [id]);
+      if (a.eventId) await syncEvent(id, () => calendarService.deleteEvent(a.eventId!));
+    });
+    console.info(`Appointment ${id} cancelled by staff ${staffId}`);
+    return fetchOne(id);
+  },
 };

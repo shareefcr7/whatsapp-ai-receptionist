@@ -18,6 +18,9 @@ import { knowledgeService } from '../services/knowledge/index.ts';
 import { leadService } from '../services/leads/index.ts';
 import {
   APPOINTMENT_STATUSES,
+  availabilitySchema,
+  bookingSchema,
+  rescheduleSchema,
   CONVERSATION_STATUSES,
   entrySchema,
   idParam,
@@ -65,6 +68,9 @@ export const apiIndex: RequestHandler = (_req, res) => {
       '/api/conversations',
       '/api/leads',
       '/api/appointments',
+      '/api/appointments/availability',
+      '/api/appointments/:id/reschedule',
+      '/api/appointments/:id/cancel',
       '/api/auth/login',
       '/api/auth/logout',
       '/api/auth/me',
@@ -162,6 +168,31 @@ export const reactivateConversationCustomer: RequestHandler = async (req, res) =
 
 export const listLeads = listEndpoint(listQuerySchema(LEAD_STATUSES), (q) => leadService.list(q));
 export const listAppointments = listEndpoint(listQuerySchema(APPOINTMENT_STATUSES), (q) => bookingService.list(q));
+
+// --- Staff booking. Any signed-in staff member; the AI does not book (it hands booking requests to staff).
+
+export const appointmentAvailability: RequestHandler = async (req, res) => {
+  const { serviceId, from, to } = availabilitySchema.parse(req.query);
+  requirePool();
+  ok(res, await bookingService.checkAvailability(serviceId, from, to));
+};
+
+export const bookAppointment: RequestHandler = async (req, res) => {
+  const input = bookingSchema.parse(req.body);
+  const appointment = await bookingService.book(input, staffId(res));
+  res.status(201);
+  ok(res, appointment);
+};
+
+export const rescheduleAppointment: RequestHandler = async (req, res) => {
+  const id = idParam.parse(req.params.id);
+  const { startsAt } = rescheduleSchema.parse(req.body);
+  ok(res, await bookingService.reschedule(id, startsAt, staffId(res)));
+};
+
+export const cancelAppointment: RequestHandler = async (req, res) => {
+  ok(res, await bookingService.cancel(idParam.parse(req.params.id), staffId(res)));
+};
 
 export const dashboardSummary: RequestHandler = async (_req, res) => {
   if (!isDatabaseConfigured) {

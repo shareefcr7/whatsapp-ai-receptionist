@@ -232,7 +232,8 @@ describe('API basics', () => {
     assert.equal(whatsAppService.verifyToken(''), false);
     // Built now, but with no Google credentials it refuses rather than pretending.
     await assert.rejects(calendarService.deleteEvent('x'), { code: 'CALENDAR_NOT_CONFIGURED' });
-    await assert.rejects(bookingService.cancel('x'), refused);
+    // Built now. With no database it refuses; with one, an ID that is not a UUID is refused by PostgreSQL (22P02).
+    await assert.rejects(bookingService.cancel('x', 'staff'), (err: { code?: string }) => ['DATABASE_NOT_CONFIGURED', '22P02'].includes(err.code ?? ''));
     await assert.rejects(leadService.updateStatus('x', 'lost'), refused);
   });
 });

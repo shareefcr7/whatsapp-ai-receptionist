@@ -84,6 +84,23 @@ export const serviceSchema = z
   .transform((s) => ({ ...s, currency: s.priceAmount === null ? null : s.currency }));
 export type ServiceInput = z.infer<typeof serviceSchema>;
 
+// A full ISO date-time with offset (the dashboard sends UTC), so the server never guesses a timezone.
+const instant = z.iso.datetime({ offset: true, error: 'Enter a date and time.' }).transform((v) => new Date(v));
+
+/** Staff booking. Strict: status, staff and calendar fields are set by the server. */
+export const bookingSchema = z.strictObject({
+  serviceId: z.uuid('Choose a service.'),
+  startsAt: instant,
+  customerPhone: z.string().trim().regex(/^\+[1-9][0-9]{6,14}$/, 'Use international format, such as +971501234567.'),
+  customerName: z.string().trim().max(200).nullable().default(null).transform((v) => v || null),
+  notes: z.string().trim().max(2000).nullable().default(null).transform((v) => v || null),
+});
+export type BookingInput = z.infer<typeof bookingSchema>;
+
+export const rescheduleSchema = z.strictObject({ startsAt: instant });
+
+export const availabilitySchema = z.object({ serviceId: z.uuid('Choose a service.'), from: instant, to: instant });
+
 // Words that make a password guessable however long it is, alone or repeated.
 const COMMON_PASSWORD_WORDS = ['password', 'passwd', 'admin', 'administrator', 'qwerty', 'qwertyuiop', 'letmein', 'welcome', 'abc', 'abcdef', 'receptionist', 'whatsapp', 'changeme', 'secret'];
 
