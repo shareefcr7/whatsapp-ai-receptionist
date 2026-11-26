@@ -1,4 +1,4 @@
-// AI auto-reply. OpenAI, Anthropic and Meta are mocked through fetch: no test contacts any of them, and nothing is billed.
+// AI auto-reply. Anthropic and Meta are mocked through fetch: no test contacts any of them, and nothing is billed.
 // Persistence tests need TEST_DATABASE_URL (a DISPOSABLE database).
 import assert from 'node:assert/strict';
 import { createHmac } from 'node:crypto';
@@ -12,14 +12,14 @@ const testDatabaseUrl = process.env.TEST_DATABASE_URL;
 assertDisposableDatabaseUrl(testDatabaseUrl); // before any hook: after() hooks still run if before() fails
 const APP_SECRET = 'test-app-secret-0123456789abcdef';
 const PHONE_NUMBER_ID = '111111111111111';
-const OPENAI_KEY = 'sk-test-not-a-real-key';
+const AI_KEY = 'sk-ant-test-not-a-real-key';
 const ACCESS_TOKEN = 'EAAtest-access-token';
 Object.assign(process.env, {
   PGAPPNAME: 'receptionist-test', // tags this run's sessions; see test/helpers/db-hygiene.ts
   NODE_ENV: 'test',
   DATABASE_URL: testDatabaseUrl ?? '',
-  OPENAI_API_KEY: OPENAI_KEY,
-  OPENAI_MODEL: 'test-model',
+  ANTHROPIC_API_KEY: AI_KEY,
+  ANTHROPIC_MODEL: 'test-model',
   AI_AUTO_REPLY_ENABLED: '', // the default must be off
   WHATSAPP_ACCESS_TOKEN: ACCESS_TOKEN,
   WHATSAPP_PHONE_NUMBER_ID: PHONE_NUMBER_ID,
@@ -35,28 +35,22 @@ const { processWebhook } = await import('../src/services/whatsapp/webhook.ts');
 const { INTERRUPTED_REASON, MEDIA_HANDOVER_REASON, recoverUnanswered, RECOVERY_REASON, replyToMessages } = await import('../src/services/ai/reply.ts');
 const { prepareTestDatabase } = await import('./helpers/db-hygiene.ts');
 
-// --- fetch mock: OpenAI and Meta calls are recorded and answered by the handlers below.
+// --- fetch mock: Anthropic and Meta calls are recorded and answered by the handlers below.
 interface Call {
   body: any;
 }
 const realFetch = globalThis.fetch;
-let openaiCalls: Call[] = [];
+let claudeCalls: Call[] = [];
 let metaCalls: Call[] = [];
-let openai: (call: Call) => Response | Promise<Response>;
-let anthropicCalls: Call[] = [];
-let anthropic: (call: Call) => Response | Promise<Response>;
+let claude: (call: Call) => Response | Promise<Response>;
 let meta: (call: Call) => Response | Promise<Response>;
 globalThis.fetch = (async (input: string | URL, init: RequestInit = {}) => {
   const url = new URL(String(input));
   if (url.hostname === '127.0.0.1') return realFetch(input, init);
   const call = { body: JSON.parse(String(init.body)) };
-  if (url.hostname === 'api.openai.com') {
-    openaiCalls.push(call);
-    return openai(call);
-  }
   if (url.hostname === 'api.anthropic.com') {
-    anthropicCalls.push(call);
-    return anthropic(call);
+    claudeCalls.push(call);
+    return claude(call);
   }
   if (url.hostname === 'graph.facebook.com') {
     metaCalls.push(call);
@@ -64,9 +58,11 @@ globalThis.fetch = (async (input: string | URL, init: RequestInit = {}) => {
   }
   throw new Error(`unexpected request to ${url.hostname}`);
 }) as typeof fetch;
-const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status });
-const aiSays = (content: string) =>
-  json(200, { model: 'test-model', choices: [{ message: { content } }], usage: { prompt_tokens: 120, completion_tokens: 15 } });
+// The Anthropic SDK reads JSON only with this content type; retry-after-ms: 0 keeps its automatic retries instant.
+const json = (status: number, body: unknown) =>
+  new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json', 'retry-after-ms': '0' } });
+const aiSays = (text: string) =>
+  json(200, { id: 'msg_1', type: 'message', role: 'assistant', model: 'test-model', content: [{ type: 'text', text }], stop_reason: 'end_turn', usage: { input_tokens: 120, output_tokens: 15 } });
 let outSeq = 0; // unique like Meta's IDs, even for sends released in the same millisecond
 const metaAccepts = () => json(200, { messages: [{ id: `wamid.OUT.${++outSeq}.${Date.now()}` }] });
 
@@ -116,13 +112,9 @@ after(async () => {
   }
 });
 beforeEach(() => {
-  openaiCalls = [];
+  claudeCalls = [];
   metaCalls = [];
-  openai = () => {
-    throw new Error('unexpected OpenAI call');
-  };
-  anthropicCalls = [];
-  anthropic = () => {
+  claude = () => {
     throw new Error('unexpected Anthropic call');
   };
   meta = () => {
@@ -166,8 +158,9 @@ describe('AI_AUTO_REPLY_ENABLED', () => {
     assert.equal(parseEnv({}).AI_AUTO_REPLY_ENABLED, false);
     assert.equal(parseEnv({ AI_AUTO_REPLY_ENABLED: '' }).AI_AUTO_REPLY_ENABLED, false);
     assert.equal(parseEnv({ AI_AUTO_REPLY_ENABLED: 'false' }).AI_AUTO_REPLY_ENABLED, false);
-    assert.equal(parseEnv({ AI_AUTO_REPLY_ENABLED: 'true' }).AI_AUTO_REPLY_ENABLED, true);
-    assert.equal(parseEnv({ AI_AUTO_REPLY_ENABLED: ' TRUE ' }).AI_AUTO_REPLY_ENABLED, true);
+    // On needs a key (see anthropic.test.ts).
+    assert.equal(parseEnv({ AI_AUTO_REPLY_ENABLED: 'true', ANTHROPIC_API_KEY: AI_KEY }).AI_AUTO_REPLY_ENABLED, true);
+    assert.equal(parseEnv({ AI_AUTO_REPLY_ENABLED: ' TRUE ', ANTHROPIC_API_KEY: AI_KEY }).AI_AUTO_REPLY_ENABLED, true);
     for (const v of ['yes', '1', 'on', 'ture']) {
       assert.throws(() => parseEnv({ AI_AUTO_REPLY_ENABLED: v }), /AI_AUTO_REPLY_ENABLED: must be "true" or "false"/);
     }
@@ -182,7 +175,7 @@ describe('AI_AUTO_REPLY_ENABLED', () => {
     env.AI_AUTO_REPLY_ENABLED = false;
     const outcomes = await replyToMessages([{ messageId: '00000000-0000-4000-8000-000000000000', conversationId: 'c' }]);
     assert.deepEqual(outcomes, ['disabled']);
-    assert.equal(openaiCalls.length + metaCalls.length, 0);
+    assert.equal(claudeCalls.length + metaCalls.length, 0);
     assert.equal(info.mock.callCount(), 0);
   });
 
@@ -217,16 +210,15 @@ describe('auto-reply (database)', { skip: !testDatabaseUrl }, () => {
   it('answers a text message from knowledge, sends it, and records the message and usage', async (t) => {
     t.mock.method(console, 'info', () => {});
     await q(`INSERT INTO business_info (key, category, title, content, is_published) VALUES ('test_reply_faq', 'faq', 'Parking', 'Free parking behind the building', true)`);
-    openai = () => aiSays('Yes, parking is free behind the building.');
+    claude = () => aiSays('Yes, parking is free behind the building.');
     meta = () => json(200, { messages: [{ id: 'wamid.OUT.ok' }] });
 
     const received = await receive(text('15550002001', 'Is there parking?'));
     assert.deepEqual(await replyToMessages(received), ['sent']);
 
-    assert.equal(openaiCalls.length, 1);
-    const [system, ...history] = openaiCalls[0]!.body.messages;
-    assert.match(system.content, /Parking: Free parking behind the building/);
-    assert.deepEqual(history, [{ role: 'user', content: 'Is there parking?' }]);
+    assert.equal(claudeCalls.length, 1);
+    assert.match(claudeCalls[0]!.body.system, /Parking: Free parking behind the building/);
+    assert.deepEqual(claudeCalls[0]!.body.messages, [{ role: 'user', content: 'Is there parking?' }]);
     assert.equal(metaCalls.length, 1);
     assert.equal(metaCalls[0]!.body.to, '15550002001');
     assert.deepEqual(metaCalls[0]!.body.text, { body: 'Yes, parking is free behind the building.', preview_url: false });
@@ -239,36 +231,22 @@ describe('auto-reply (database)', { skip: !testDatabaseUrl }, () => {
       { direction: 'outbound', sender_type: 'ai', content: 'Yes, parking is free behind the building.', status: 'sent', whatsapp_message_id: 'wamid.OUT.ok', error_message: null, id: undefined },
     );
     assert.deepEqual(await usageOf(cv.id), [
-      { provider: 'openai', operation: 'chat_completion', model: 'test-model', input_tokens: 120, output_tokens: 15, units: 1, message_id: out.id },
+      { provider: 'anthropic', operation: 'chat_completion', model: 'test-model', input_tokens: 120, output_tokens: 15, units: 1, message_id: out.id },
       { provider: 'whatsapp', operation: 'send_text', model: null, input_tokens: 0, output_tokens: 0, units: 1, message_id: out.id },
     ]);
     assert.deepEqual(await handoversOf(cv.id), []);
   });
 
-  it('AI_PROVIDER=anthropic: Claude answers through the same workflow, usage is recorded as anthropic, and the daily limits count both providers', async (t) => {
+  it('usage recorded before Claude became the only provider (provider openai) still counts towards the limits', async (t) => {
     t.mock.method(console, 'info', () => {});
-    Object.assign(env, { AI_PROVIDER: 'anthropic', ANTHROPIC_API_KEY: 'sk-ant-test-not-a-real-key', ANTHROPIC_MODEL: 'claude-sonnet-5-5' });
-    t.after(() => Object.assign(env, { AI_PROVIDER: 'openai', ANTHROPIC_API_KEY: undefined }));
-    anthropic = () =>
-      new Response(
-        JSON.stringify({ id: 'msg_1', type: 'message', role: 'assistant', model: 'claude-sonnet-5-5', content: [{ type: 'text', text: 'We open at 9.' }], stop_reason: 'end_turn', usage: { input_tokens: 200, output_tokens: 30 } }),
-        { status: 200, headers: { 'content-type': 'application/json' } },
-      );
+    claude = () => aiSays('We open at 9.');
     meta = metaAccepts;
-
     assert.deepEqual(await replyToMessages(await receive(text('15550002090', 'When do you open?'))), ['sent']);
-    assert.deepEqual([anthropicCalls.length, openaiCalls.length], [1, 0]);
-    assert.deepEqual(anthropicCalls[0]!.body.messages, [{ role: 'user', content: 'When do you open?' }]);
     const cv = await conversationOf('+15550002090');
-    const out = (await messagesOf(cv.id)).at(-1)!;
-    assert.deepEqual([out.sender_type, out.content, out.status], ['ai', 'We open at 9.', 'sent']);
-    assert.deepEqual((await usageOf(cv.id))[0], { provider: 'anthropic', operation: 'chat_completion', model: 'claude-sonnet-5-5', input_tokens: 200, output_tokens: 30, units: 1, message_id: out.id });
-
-    // An earlier OpenAI call by the same customer counts towards the per-customer limit too.
     await q(`INSERT INTO usage_logs (provider, operation, conversation_id) VALUES ('openai', 'chat_completion', $1)`, [cv.id]);
     env.AI_CUSTOMER_DAILY_REPLY_LIMIT = 2;
     assert.deepEqual(await replyToMessages(await receive(text('15550002090', 'And on Sunday?'))), ['limit_reached']);
-    assert.equal(anthropicCalls.length, 1);
+    assert.equal(claudeCalls.length, 1);
   });
 
   it('sends the latest 20 text messages as context, oldest first, without media or failed replies', async (t) => {
@@ -288,11 +266,11 @@ describe('auto-reply (database)', { skip: !testDatabaseUrl }, () => {
       { id: `wamid.AI${++seq}`, from: '15550002002', timestamp: String(T0 + 200), type: 'image', image: {} },
       text('15550002002', 'latest question', T0 + 300),
     );
-    openai = () => aiSays('Answer.');
+    claude = () => aiSays('Answer.');
     meta = metaAccepts;
     assert.deepEqual(await replyToMessages(latest), ['outdated', 'sent']); // the image is superseded by the later text
 
-    const history = openaiCalls[0]!.body.messages.slice(1);
+    const history = claudeCalls[0]!.body.messages;
     assert.equal(history.length, 20);
     assert.deepEqual(history.at(-1), { role: 'user', content: 'latest question' });
     assert.deepEqual(history[0], { role: 'user', content: 'message 6' });
@@ -306,10 +284,10 @@ describe('auto-reply (database)', { skip: !testDatabaseUrl }, () => {
     const firstTime = await receive(m);
     assert.equal(firstTime.length, 1);
     assert.deepEqual(await receive(m), []);
-    openai = () => aiSays('Hi!');
+    claude = () => aiSays('Hi!');
     meta = metaAccepts;
     await replyToMessages(firstTime);
-    assert.equal(openaiCalls.length, 1);
+    assert.equal(claudeCalls.length, 1);
   });
 
   it('skips closed, staff-managed and opted-out conversations, and media without text, without calling anyone', async (t) => {
@@ -333,7 +311,7 @@ describe('auto-reply (database)', { skip: !testDatabaseUrl }, () => {
       const media = await receive({ id: `wamid.AI${++seq}`, from: '15550002015', timestamp: String(NOW), type: 'sticker' });
       assert.deepEqual(await replyToMessages(media), ['media_handover']);
       assert.equal((await q(`SELECT cv.status FROM conversations cv JOIN customers c ON c.id = cv.customer_id WHERE c.phone_number = '+15550002015'`))[0].status, 'handover_requested');
-      assert.equal(openaiCalls.length + metaCalls.length, 0);
+      assert.equal(claudeCalls.length + metaCalls.length, 0);
     } finally {
       await q(`DELETE FROM staff_users WHERE email = 'reply-test@example.test'`);
     }
@@ -342,17 +320,17 @@ describe('auto-reply (database)', { skip: !testDatabaseUrl }, () => {
   it('two messages in one delivery get one reply, to the latest, with both in context', async (t) => {
     t.mock.method(console, 'info', () => {});
     const received = await receive(text('15550002020', 'Hi', NOW), text('15550002020', 'Are you open today?', NOW + 1));
-    openai = () => aiSays('Yes, until 5.');
+    claude = () => aiSays('Yes, until 5.');
     meta = metaAccepts;
     assert.deepEqual(await replyToMessages(received), ['outdated', 'sent']);
-    assert.equal(openaiCalls.length, 1);
-    assert.deepEqual(openaiCalls[0]!.body.messages.slice(1).map((m: any) => m.content), ['Hi', 'Are you open today?']);
+    assert.equal(claudeCalls.length, 1);
+    assert.deepEqual(claudeCalls[0]!.body.messages.map((m: any) => m.content), ['Hi', 'Are you open today?']);
     assert.equal(metaCalls.length, 1);
   });
 
   it('two messages in the same second, delivered separately, are both answered', async (t) => {
     t.mock.method(console, 'info', () => {});
-    openai = () => aiSays('Answer.');
+    claude = () => aiSays('Answer.');
     meta = metaAccepts;
     const second = Math.floor(Date.now() / 1000) - 30;
     assert.deepEqual(await replyToMessages(await receive(text('15550002021', 'first', second))), ['sent']);
@@ -365,37 +343,37 @@ describe('auto-reply (database)', { skip: !testDatabaseUrl }, () => {
     let maxInFlight = 0;
     let release!: () => void;
     const gate = new Promise<void>((resolve) => (release = resolve));
-    openai = async () => {
+    claude = async () => {
       maxInFlight = Math.max(maxInFlight, ++inFlight);
-      if (openaiCalls.length === 1) await gate;
+      if (claudeCalls.length === 1) await gate;
       inFlight--;
-      return aiSays(`reply ${openaiCalls.length}`);
+      return aiSays(`reply ${claudeCalls.length}`);
     };
     meta = metaAccepts;
 
     const a = await receive(text('15550002030', 'first', NOW));
     const firstRun = replyToMessages(a);
-    await until(() => openaiCalls.length > 0);
+    await until(() => claudeCalls.length > 0);
     const b = await receive(text('15550002030', 'second', NOW + 5));
     const secondRun = replyToMessages(b);
     await new Promise((r) => setTimeout(r, 50));
-    assert.equal(openaiCalls.length, 1, 'the second message waits for the first');
+    assert.equal(claudeCalls.length, 1, 'the second message waits for the first');
     release();
     assert.deepEqual([...(await firstRun), ...(await secondRun)], ['outdated', 'sent']);
     assert.equal(maxInFlight, 1);
     assert.equal(metaCalls.length, 1);
     assert.equal(metaCalls[0]!.body.text.body, 'reply 2');
     const cv = await conversationOf('+15550002030');
-    // Both OpenAI calls were billed: two usage rows, the unsent one tied to no message.
+    // Both Claude calls were billed: two usage rows, the unsent one tied to no message.
     const usage = await usageOf(cv.id);
-    assert.equal(usage.filter((u) => u.provider === 'openai').length, 2);
-    assert.equal(usage.filter((u) => u.provider === 'openai' && u.message_id === null).length, 1);
+    assert.equal(usage.filter((u) => u.provider === 'anthropic').length, 2);
+    assert.equal(usage.filter((u) => u.provider === 'anthropic' && u.message_id === null).length, 1);
   });
 
-  it('a staff takeover while OpenAI is answering stops the send', async (t) => {
+  it('a staff takeover while Claude is answering stops the send', async (t) => {
     t.mock.method(console, 'info', () => {});
     const received = await receive(text('15550002031', 'Can I speak to someone?'));
-    openai = async () => {
+    claude = async () => {
       await q(`UPDATE conversations SET status = 'human_active' WHERE id = $1`, [received[0]!.conversationId]);
       return aiSays('Sure.');
     };
@@ -407,7 +385,7 @@ describe('auto-reply (database)', { skip: !testDatabaseUrl }, () => {
   it('a handover request is sent without the marker and moves the conversation to staff', async (t) => {
     t.mock.method(console, 'info', () => {});
     const received = await receive(text('15550002040', 'I want to book'));
-    openai = () => aiSays('A team member will follow up shortly.\n[HANDOVER]');
+    claude = () => aiSays('A team member will follow up shortly.\n[HANDOVER]');
     meta = metaAccepts;
     assert.deepEqual(await replyToMessages(received), ['handover']);
     assert.equal(metaCalls[0]!.body.text.body, 'A team member will follow up shortly.');
@@ -419,19 +397,19 @@ describe('auto-reply (database)', { skip: !testDatabaseUrl }, () => {
   it('an empty AI reply sends nothing and hands over', async (t) => {
     t.mock.method(console, 'info', () => {});
     const received = await receive(text('15550002041', 'hmm'));
-    openai = () => aiSays('[HANDOVER]');
+    claude = () => aiSays('[HANDOVER]');
     assert.deepEqual(await replyToMessages(received), ['handover']);
     assert.equal(metaCalls.length, 0);
     const cv = await conversationOf('+15550002041');
     assert.equal(cv.status, 'handover_requested');
     assert.equal((await messagesOf(cv.id)).length, 1);
-    assert.equal((await usageOf(cv.id)).length, 1); // OpenAI still billed
+    assert.equal((await usageOf(cv.id)).length, 1); // Claude still billed
   });
 
-  it('an OpenAI failure records the reason and hands over, with nothing sent', async (t) => {
+  it('an Claude failure records the reason and hands over, with nothing sent', async (t) => {
     t.mock.method(console, 'info', () => {});
     const received = await receive(text('15550002050', 'Hello?'));
-    openai = () => json(429, { error: { code: 'insufficient_quota', message: `key ${OPENAI_KEY}` } });
+    claude = () => json(400, { type: 'error', error: { type: 'billing_error', message: `key ${AI_KEY}` } });
     assert.deepEqual(await replyToMessages(received), ['ai_failed']);
     assert.equal(metaCalls.length, 0);
     const cv = await conversationOf('+15550002050');
@@ -441,10 +419,10 @@ describe('auto-reply (database)', { skip: !testDatabaseUrl }, () => {
     assert.deepEqual(await usageOf(cv.id), []);
   });
 
-  it('a WhatsApp failure saves the reply as failed, records OpenAI usage only, and hands over', async (t) => {
+  it('a WhatsApp failure saves the reply as failed, records Claude usage only, and hands over', async (t) => {
     t.mock.method(console, 'info', () => {});
     const received = await receive(text('15550002051', 'Hello?'));
-    openai = () => aiSays('Hello! How can I help?');
+    claude = () => aiSays('Hello! How can I help?');
     meta = () => json(400, { error: { code: 131047, message: 'detail +15550002051' } });
     assert.deepEqual(await replyToMessages(received), ['send_failed']);
     const cv = await conversationOf('+15550002051');
@@ -453,7 +431,7 @@ describe('auto-reply (database)', { skip: !testDatabaseUrl }, () => {
     assert.equal(out.whatsapp_message_id, null);
     assert.match(out.error_message, /24 hours/);
     assert.ok(!out.error_message.includes('15550002051'));
-    assert.deepEqual((await usageOf(cv.id)).map((u) => [u.provider, u.message_id]), [['openai', out.id]]);
+    assert.deepEqual((await usageOf(cv.id)).map((u) => [u.provider, u.message_id]), [['anthropic', out.id]]);
     assert.equal(cv.status, 'handover_requested');
     assert.deepEqual(await handoversOf(cv.id), ['WhatsApp send failed: WHATSAPP_WINDOW_CLOSED']);
   });
@@ -463,8 +441,8 @@ describe('auto-reply (database)', { skip: !testDatabaseUrl }, () => {
     for (const level of ['info', 'warn', 'error', 'log'] as const) t.mock.method(console, level, (...args: unknown[]) => lines.push(args.map(String).join(' ')));
     let release!: () => void;
     const gate = new Promise<void>((resolve) => (release = resolve));
-    openai = async () => {
-      await gate; // OpenAI cannot answer until the test has Meta's response in hand
+    claude = async () => {
+      await gate; // Claude cannot answer until the test has Meta's response in hand
       return aiSays('Secret reply text');
     };
     meta = metaAccepts;
@@ -483,7 +461,7 @@ describe('auto-reply (database)', { skip: !testDatabaseUrl }, () => {
     const cv = await conversationOf('+15550002060');
     assert.ok(lines.includes(`AI auto-reply: sent (conversation ${cv.id})`), lines.join('\n'));
     for (const line of lines) {
-      for (const secret of ['my private question', 'Secret reply text', '15550002060', OPENAI_KEY, ACCESS_TOKEN, APP_SECRET]) {
+      for (const secret of ['my private question', 'Secret reply text', '15550002060', AI_KEY, ACCESS_TOKEN, APP_SECRET]) {
         assert.ok(!line.includes(secret), `log leaked ${secret}: ${line}`);
       }
     }
@@ -500,7 +478,7 @@ describe('auto-reply (database)', { skip: !testDatabaseUrl }, () => {
     });
     assert.equal(res.status, 200);
     await new Promise((r) => setTimeout(r, 100));
-    assert.equal(openaiCalls.length + metaCalls.length, 0);
+    assert.equal(claudeCalls.length + metaCalls.length, 0);
     const cv = await conversationOf('+15550002061');
     assert.equal((await messagesOf(cv.id)).length, 1);
   });
@@ -523,8 +501,8 @@ describe('cost limits and stale messages (database)', { skip: !testDatabaseUrl }
   const statusOf = async (conversationId: string) => (await q(`SELECT status FROM conversations WHERE id = $1`, [conversationId]))[0].status;
   const handoverReasons = async (conversationId: string) =>
     (await q(`SELECT reason FROM handover_logs WHERE conversation_id = $1`, [conversationId])).map((r) => r.reason);
-  const openAiCallsInLastDay = async () =>
-    (await q(`SELECT count(*)::int AS n FROM usage_logs WHERE provider = 'openai' AND occurred_at > now() - interval '24 hours'`))[0].n as number;
+  const aiCallsInLastDay = async () =>
+    (await q(`SELECT count(*)::int AS n FROM usage_logs WHERE provider IN ('openai', 'anthropic') AND occurred_at > now() - interval '24 hours'`))[0].n as number;
 
   beforeEach(async (ctx) => {
     const t = ctx as TestContext;
@@ -532,11 +510,11 @@ describe('cost limits and stale messages (database)', { skip: !testDatabaseUrl }
     t.mock.method(console, 'info', () => {});
   });
 
-  it('a message delivered later than the maximum age goes to staff without calling OpenAI; its redelivery is ignored', async () => {
+  it('a message delivered later than the maximum age goes to staff without calling Claude; its redelivery is ignored', async () => {
     const late = text('15550002070', 'Are you open?', Math.floor(Date.now() / 1000) - 16 * 60); // default limit: 15 minutes
     const received = await receive(late);
     assert.deepEqual(await replyToMessages(received), ['stale']);
-    assert.equal(openaiCalls.length + metaCalls.length, 0);
+    assert.equal(claudeCalls.length + metaCalls.length, 0);
     const cid = received[0]!.conversationId;
     assert.equal(await statusOf(cid), 'handover_requested');
     assert.deepEqual(await handoverReasons(cid), ['Message older than 15 minutes; not answered by AI']);
@@ -550,19 +528,19 @@ describe('cost limits and stale messages (database)', { skip: !testDatabaseUrl }
     const twoMinutesOld = Math.floor(Date.now() / 1000) - 120;
     assert.deepEqual(await replyToMessages(await receive(text('15550002071', 'hi', twoMinutesOld))), ['stale']);
     env.AI_MAX_MESSAGE_AGE_MINUTES = 5;
-    openai = () => aiSays('Hello!');
+    claude = () => aiSays('Hello!');
     meta = metaAccepts;
     assert.deepEqual(await replyToMessages(await receive(text('15550002072', 'hi', twoMinutesOld))), ['sent']);
   });
 
-  it('stops at the per-customer limit, before calling OpenAI, and hands over', async () => {
+  it('stops at the per-customer limit, before calling Claude, and hands over', async () => {
     env.AI_CUSTOMER_DAILY_REPLY_LIMIT = 2;
-    openai = () => aiSays('Answer.');
+    claude = () => aiSays('Answer.');
     meta = metaAccepts;
     const outcomes = [];
     for (let i = 0; i < 3; i++) outcomes.push(...(await replyToMessages(await receive(text('15550002073', `question ${i}`)))));
     assert.deepEqual(outcomes, ['sent', 'sent', 'limit_reached']);
-    assert.equal(openaiCalls.length, 2);
+    assert.equal(claudeCalls.length, 2);
     const [{ id: cid }] = await q(`SELECT cv.id FROM conversations cv JOIN customers c ON c.id = cv.customer_id WHERE c.phone_number = '+15550002073'`);
     assert.equal(await statusOf(cid), 'handover_requested');
     assert.deepEqual(await handoverReasons(cid), ['AI per-customer limit reached']);
@@ -571,21 +549,21 @@ describe('cost limits and stale messages (database)', { skip: !testDatabaseUrl }
   });
 
   it('stops at the daily limit across all customers; 0 turns AI replies off', async () => {
-    openai = () => aiSays('Answer.');
+    claude = () => aiSays('Answer.');
     meta = metaAccepts;
-    env.AI_DAILY_REPLY_LIMIT = (await openAiCallsInLastDay()) + 1;
+    env.AI_DAILY_REPLY_LIMIT = (await aiCallsInLastDay()) + 1;
     assert.deepEqual(await replyToMessages(await receive(text('15550002075', 'hi'))), ['sent']);
     const blocked = await receive(text('15550002076', 'hi'));
     assert.deepEqual(await replyToMessages(blocked), ['limit_reached']);
     assert.deepEqual(await handoverReasons(blocked[0]!.conversationId), ['AI daily limit reached']);
     env.AI_DAILY_REPLY_LIMIT = 0;
     assert.deepEqual(await replyToMessages(await receive(text('15550002077', 'hi'))), ['limit_reached']);
-    assert.equal(openaiCalls.length, 1);
+    assert.equal(claudeCalls.length, 1);
   });
 
   it('concurrent replies cannot overshoot the limit', async () => {
-    env.AI_DAILY_REPLY_LIMIT = (await openAiCallsInLastDay()) + 2;
-    openai = async () => {
+    env.AI_DAILY_REPLY_LIMIT = (await aiCallsInLastDay()) + 2;
+    claude = async () => {
       await new Promise((r) => setTimeout(r, 30)); // all requests overlap
       return aiSays('Answer.');
     };
@@ -595,15 +573,15 @@ describe('cost limits and stale messages (database)', { skip: !testDatabaseUrl }
     const outcomes = await replyToMessages(received); // six conversations, all at once
     assert.equal(outcomes.filter((o) => o === 'sent').length, 2, outcomes.join());
     assert.equal(outcomes.filter((o) => o === 'limit_reached').length, 4);
-    assert.equal(openaiCalls.length, 2);
+    assert.equal(claudeCalls.length, 2);
   });
 
-  it('a failed OpenAI call does not use up the limit; a reservation for a completed call does', async () => {
+  it('a failed Claude call does not use up the limit; a reservation for a completed call does', async () => {
     env.AI_CUSTOMER_DAILY_REPLY_LIMIT = 1;
-    openai = () => json(500, {});
+    claude = () => json(500, { type: 'error', error: { type: 'api_error', message: 'boom' } });
     assert.deepEqual(await replyToMessages(await receive(text('15550002090', 'hi'))), ['ai_failed']);
     await q(`UPDATE conversations SET status = 'open' WHERE customer_id = (SELECT id FROM customers WHERE phone_number = '+15550002090')`);
-    openai = () => aiSays('Hello!');
+    claude = () => aiSays('Hello!');
     meta = metaAccepts;
     assert.deepEqual(await replyToMessages(await receive(text('15550002090', 'hi again'))), ['sent']);
     assert.deepEqual(await replyToMessages(await receive(text('15550002090', 'and again'))), ['limit_reached']);
@@ -673,7 +651,7 @@ describe('robustness (database)', { skip: !testDatabaseUrl }, () => {
     let maxInFlight = 0;
     let release!: () => void;
     const gate = new Promise<void>((r) => (release = r));
-    openai = () => aiSays('Answer.');
+    claude = () => aiSays('Answer.');
     meta = async () => {
       maxInFlight = Math.max(maxInFlight, ++inFlight);
       await gate; // Meta is stuck
@@ -717,7 +695,7 @@ describe('robustness (database)', { skip: !testDatabaseUrl }, () => {
     const cv = await conversation('+15550002200');
     assert.equal(cv.status, 'handover_requested');
     assert.deepEqual(await reasons(cv.id), ['AI reply failed: unexpected error (57P01)']);
-    assert.equal(openaiCalls.length + metaCalls.length, 0);
+    assert.equal(claudeCalls.length + metaCalls.length, 0);
     assert.deepEqual(lines, [`AI auto-reply: error 57P01 (conversation ${cv.id})`]);
     for (const l of lines) assert.ok(!l.includes('15550002200') && !l.includes('private'), l);
   });
@@ -763,13 +741,13 @@ describe('robustness (database)', { skip: !testDatabaseUrl }, () => {
       assert.deepEqual(await reasons(target.id), [RECOVERY_REASON]);
       // Meta redelivers the lost message: a duplicate, so still no AI call; the handover stands.
       assert.deepEqual(await receive(lost), []);
-      assert.equal(openaiCalls.length + metaCalls.length, 0);
+      assert.equal(claudeCalls.length + metaCalls.length, 0);
     } finally {
       await q(`DELETE FROM staff_users WHERE email = 'recovery-test@example.test'`);
     }
   });
 
-  it('M3: images, audio and video without a caption go to staff without calling OpenAI', async () => {
+  it('M3: images, audio and video without a caption go to staff without calling Claude', async () => {
     const media: WaMessage[] = [
       { id: `wamid.AI${++seq}`, from: '15550002230', timestamp: String(minutesAgo(1)), type: 'image', image: {} },
       { id: `wamid.AI${++seq}`, from: '15550002231', timestamp: String(minutesAgo(1)), type: 'audio' },
@@ -781,11 +759,11 @@ describe('robustness (database)', { skip: !testDatabaseUrl }, () => {
       assert.equal(cv.status, 'handover_requested', m.type);
       assert.deepEqual(await reasons(cv.id), [MEDIA_HANDOVER_REASON], m.type);
     }
-    assert.equal(openaiCalls.length + metaCalls.length, 0);
+    assert.equal(claudeCalls.length + metaCalls.length, 0);
   });
 
   it('M3: a captioned image is still answered by the AI; a reaction is ignored and supersedes nothing', async () => {
-    openai = () => aiSays('Nice photo! How can I help?');
+    claude = () => aiSays('Nice photo! How can I help?');
     meta = metaAccepts;
     const captioned = await receive({ id: `wamid.AI${++seq}`, from: '15550002233', timestamp: String(minutesAgo(1)), type: 'image', image: { caption: 'Is this the right product?' } });
     assert.deepEqual(await replyToMessages(captioned), ['sent']);
@@ -797,7 +775,7 @@ describe('robustness (database)', { skip: !testDatabaseUrl }, () => {
     const cv = await conversation('+15550002234');
     assert.equal(cv.status, 'open');
     assert.deepEqual(await reasons(cv.id), []);
-    assert.equal(openaiCalls.length, 2);
+    assert.equal(claudeCalls.length, 2);
   });
 
   it('M3: recovery picks up an unprocessed media-only message once, and still respects opt-out and closed', async () => {
@@ -818,11 +796,11 @@ describe('robustness (database)', { skip: !testDatabaseUrl }, () => {
     assert.equal((await conversation('+15550002241')).status, 'open');
     assert.equal((await conversation('+15550002242')).status, 'closed');
     assert.equal((await conversation('+15550002243')).status, 'open');
-    assert.equal(openaiCalls.length + metaCalls.length, 0);
+    assert.equal(claudeCalls.length + metaCalls.length, 0);
   });
 
   it('A: an AI reply that times out is "unknown": not retried, handed to staff, and kept in the AI context', async () => {
-    openai = () => aiSays('We open at 9.');
+    claude = () => aiSays('We open at 9.');
     meta = () => {
       throw new DOMException('The operation was aborted due to timeout', 'TimeoutError');
     };
@@ -836,15 +814,15 @@ describe('robustness (database)', { skip: !testDatabaseUrl }, () => {
     assert.equal(row.status, 'unknown');
     assert.match(row.error_message, /may already have reached the customer/);
     const usage = await q(`SELECT provider FROM usage_logs WHERE conversation_id = $1 ORDER BY provider`, [cv.id]);
-    assert.deepEqual(usage.map((u) => u.provider), ['openai']); // OpenAI billed; WhatsApp unconfirmed, not counted
+    assert.deepEqual(usage.map((u) => u.provider), ['anthropic']); // Claude billed; WhatsApp unconfirmed, not counted
 
     // Staff hand it back; the next customer message is answered with the possibly-delivered reply in context.
     await q(`UPDATE conversations SET status = 'open' WHERE id = $1`, [cv.id]);
     meta = metaAccepts;
-    openaiCalls = [];
+    claudeCalls = [];
     // Stamped now (the helper's default is 2 minutes ago), so it sorts after the AI reply just saved.
     assert.deepEqual(await replyToMessages(await receive(text('15550002250', 'Hello?', Math.floor(Date.now() / 1000) + 1))), ['sent']);
-    const history = openaiCalls[0]!.body.messages.slice(1).map((x: any) => [x.role, x.content]);
+    const history = claudeCalls[0]!.body.messages.map((x: any) => [x.role, x.content]);
     assert.deepEqual(history, [['user', 'When do you open?'], ['assistant', 'We open at 9.'], ['user', 'Hello?']]);
   });
 
@@ -867,13 +845,13 @@ describe('robustness (database)', { skip: !testDatabaseUrl }, () => {
     assert.deepEqual(await reasons(cid), [INTERRUPTED_REASON]);
     assert.equal(await recoverUnanswered(), 0); // idempotent
     assert.deepEqual(await reasons(cid), [INTERRUPTED_REASON]);
-    assert.equal(openaiCalls.length + metaCalls.length, 0, 'not resent');
+    assert.equal(claudeCalls.length + metaCalls.length, 0, 'not resent');
     // Handed back, the next customer message is answered with the possibly-delivered reply in context.
     await q(`UPDATE conversations SET status = 'open' WHERE id = $1`, [cid]);
-    openai = () => aiSays('Anything else?');
+    claude = () => aiSays('Anything else?');
     meta = metaAccepts;
     assert.deepEqual(await replyToMessages(await receive(text('15550002260', 'Thanks', Math.floor(Date.now() / 1000) + 1))), ['sent']);
-    assert.deepEqual(openaiCalls[0]!.body.messages.slice(1).map((x: any) => x.content), ['When do you open?', 'We open at 9.', 'Thanks']);
+    assert.deepEqual(claudeCalls[0]!.body.messages.map((x: any) => x.content), ['When do you open?', 'We open at 9.', 'Thanks']);
   });
 
   it('M3: concurrent sweeps hand an interrupted send over exactly once', async () => {
@@ -891,7 +869,7 @@ describe('robustness (database)', { skip: !testDatabaseUrl }, () => {
     env.AI_MAX_MESSAGE_AGE_MINUTES = 60;
     let release!: () => void;
     const gate = new Promise<void>((res) => (release = res));
-    openai = async () => {
+    claude = async () => {
       await gate;
       return aiSays('Answer.');
     };
@@ -900,7 +878,7 @@ describe('robustness (database)', { skip: !testDatabaseUrl }, () => {
     const oldRow = await interruptedAiReply(busy[0]!.conversationId, 9);
     const replying = replyToMessages(busy);
     try {
-      await until(() => openaiCalls.length === 1);
+      await until(() => claudeCalls.length === 1);
       assert.equal(await recoverUnanswered(), 0);
       assert.equal((await messageRow(fresh)).status, 'queued');
       assert.equal((await messageRow(oldRow)).status, 'queued');
@@ -975,7 +953,7 @@ describe('robustness (database)', { skip: !testDatabaseUrl }, () => {
     env.AI_MAX_MESSAGE_AGE_MINUTES = 60; // old enough for recovery, young enough for the AI
     let release!: () => void;
     const gate = new Promise<void>((r) => (release = r));
-    openai = async () => {
+    claude = async () => {
       await gate;
       return aiSays('Answer.');
     };
@@ -983,7 +961,7 @@ describe('robustness (database)', { skip: !testDatabaseUrl }, () => {
     const received = await receive(text('15550002220', 'slow one', minutesAgo(10)));
     const reply = replyToMessages(received);
     try {
-      await until(() => openaiCalls.length === 1);
+      await until(() => claudeCalls.length === 1);
       assert.equal(await recoverUnanswered(), 0);
     } finally {
       release();

@@ -16,7 +16,7 @@ Object.assign(process.env, {
   WHATSAPP_VERIFY_TOKEN: 'verify-token-for-tests',
   AI_AUTO_REPLY_ENABLED: 'false',
 });
-for (const key of ['OPENAI_API_KEY', 'WHATSAPP_ACCESS_TOKEN', 'WHATSAPP_PHONE_NUMBER_ID']) delete process.env[key];
+for (const key of ['ANTHROPIC_API_KEY', 'WHATSAPP_ACCESS_TOKEN', 'WHATSAPP_PHONE_NUMBER_ID']) delete process.env[key];
 
 const { app } = await import('../src/app.ts');
 const { pool } = await import('../src/database/pool.ts');

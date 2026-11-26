@@ -24,13 +24,11 @@ const schema = z
       (v) => (v === '' ? undefined : v),
       z.url({ protocol: /^postgres(ql)?$/, error: 'must be a postgres:// or postgresql:// URL' }).optional(),
     ),
-    // Which provider answers customers. Blank = openai, so an existing deployment keeps its behaviour until this is set.
+    // Anthropic Claude is the only provider. Kept so a leftover AI_PROVIDER=openai fails startup instead of being ignored.
     AI_PROVIDER: z.preprocess(
       blankToUndefined,
-      z.enum(['openai', 'anthropic'], { error: 'must be "openai" or "anthropic"' }).default('openai'),
+      z.literal('anthropic', { error: 'must be "anthropic" (Anthropic Claude is the only AI provider) or blank' }).default('anthropic'),
     ),
-    OPENAI_API_KEY: optional,
-    OPENAI_MODEL: z.preprocess((v) => (v === '' ? undefined : v), z.string().default('gpt-4.1-mini')),
     ANTHROPIC_API_KEY: optional,
     ANTHROPIC_MODEL: z.preprocess((v) => (v === '' ? undefined : v), z.string().default('claude-sonnet-5-5')),
     // Off unless exactly "true": a typo fails startup instead of silently enabling paid replies.
@@ -38,7 +36,7 @@ const schema = z
       blankToUndefined,
       z.enum(['true', 'false'], { error: 'must be "true" or "false"' }).default('false').transform((v) => v === 'true'),
     ),
-    // AI calls (either provider) allowed in any rolling 24 hours, in total and per customer. 0 stops AI replies.
+    // AI calls allowed in any rolling 24 hours, in total and per customer. 0 stops AI replies.
     AI_DAILY_REPLY_LIMIT: z.preprocess((v) => (v === '' ? undefined : v), z.coerce.number().int().min(0).max(100_000).default(200)),
     AI_CUSTOMER_DAILY_REPLY_LIMIT: z.preprocess((v) => (v === '' ? undefined : v), z.coerce.number().int().min(0).max(1_000).default(20)),
     // Server-side limit on any one database statement, so a slow or stuck query cannot hold a conversation lock or a
@@ -67,6 +65,9 @@ const schema = z
     ),
   })
   .superRefine((env, ctx) => {
+    if (env.AI_AUTO_REPLY_ENABLED && !env.ANTHROPIC_API_KEY) {
+      ctx.addIssue({ code: 'custom', path: ['ANTHROPIC_API_KEY'], message: 'is required when AI_AUTO_REPLY_ENABLED=true' });
+    }
     if (env.NODE_ENV !== 'production') return;
     for (const key of ['DATABASE_URL', 'FRONTEND_URL', 'VERCEL_PROXY_SECRET'] as const) {
       if (!env[key]) ctx.addIssue({ code: 'custom', path: [key], message: 'is required in production' });

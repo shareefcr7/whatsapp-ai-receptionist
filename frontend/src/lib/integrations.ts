@@ -8,7 +8,7 @@ const READY_DETAIL = {
 } as const;
 
 const NAMES = { whatsapp: 'WhatsApp', ai: 'AI replies', googleCalendar: 'Google Calendar' } as const;
-const PROVIDERS = { openai: 'OpenAI', anthropic: 'Claude' } as const;
+const PROVIDERS = { anthropic: 'Claude' } as const;
 
 /** The stored OAuth connection, the same source as the Settings card. Says nothing about booking, which is not built. */
 function googleItem(google: GoogleCalendarStatus): StatusItem {

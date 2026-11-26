@@ -1,6 +1,6 @@
 # WhatsApp AI Receptionist
 
-Backend API, admin dashboard and PostgreSQL schema for a WhatsApp receptionist. Staff can sign in and manage business information and services. **WhatsApp is not connected yet.** OpenAI replies and Google Calendar OAuth are built; bookings do not use the calendar yet.
+Backend API, admin dashboard and PostgreSQL schema for a WhatsApp receptionist. Staff can sign in and manage business information and services. **WhatsApp is not connected yet.** AI replies (Anthropic Claude) and Google Calendar OAuth are built; bookings do not use the calendar yet.
 
 ```bash
 nvm use                       # Node 24, from .nvmrc

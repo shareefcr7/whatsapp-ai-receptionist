@@ -1,5 +1,5 @@
 // Step 10.11 hardening: migration lock handling (against a fake connection: no database, no network) and the scrypt
-// concurrency limit. Nothing here connects to PostgreSQL or calls Meta or OpenAI.
+// concurrency limit. Nothing here connects to PostgreSQL or calls Meta or Anthropic.
 import assert from 'node:assert/strict';
 import { scryptSync, timingSafeEqual } from 'node:crypto';
 import { readdir } from 'node:fs/promises';

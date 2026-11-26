@@ -168,7 +168,7 @@ Everything else needs the proxy, including login, logout and the Google OAuth ca
 - The server listens on `0.0.0.0` and Render's `PORT` (`backend/src/server.ts`). `HOST` has no effect.
 - Health check path: `/api/health`.
 - Variables: `NODE_ENV=production`, `DATABASE_URL` (the Internal Database URL), `FRONTEND_URL` (the dashboard's exact origin), `VERCEL_PROXY_SECRET`, and the integration variables. In production the server refuses to start without `DATABASE_URL`, `FRONTEND_URL` and `VERCEL_PROXY_SECRET`.
-- AI provider: `AI_PROVIDER=anthropic` with `ANTHROPIC_API_KEY` and `ANTHROPIC_MODEL=claude-sonnet-5-5` (also the default when blank) makes Claude answer customers. A retired model ID such as `claude-3-5-sonnet-20241022` fails with `AI_MODEL_UNAVAILABLE` and every reply goes to staff; check Anthropic's [model deprecations](https://platform.claude.com/docs/en/about-claude/model-deprecations) page before changing it. `claude-sonnet-5-5` is a current model (retirement not sooner than September 28, 2027); on a refusal the API retries on a fallback model, and if that also refuses the conversation goes to staff. Blank `AI_PROVIDER` means `openai` (`OPENAI_API_KEY`, `OPENAI_MODEL`). Only the selected provider's key is used; setting `ANTHROPIC_*` alone changes nothing. Before the first Claude reply, apply `006_anthropic_usage.sql` (see "Production database migrations"): without it, recording Claude usage fails and every reply goes to staff. Check the key and model for free with `npm run ai:check` (`-- --paid` sends one tiny request). `AI_AUTO_REPLY_ENABLED` still decides whether any AI answers; keep it `false` until staging is verified.
+- AI: Anthropic Claude is the only provider. Set `ANTHROPIC_API_KEY` and `ANTHROPIC_MODEL=claude-sonnet-5-5` (also the default when blank). `AI_PROVIDER` may be blank or `anthropic`; any other value (such as a leftover `openai`) stops the server at startup. `OPENAI_*` variables are no longer read and can be deleted. With `AI_AUTO_REPLY_ENABLED=true` the server refuses to start without `ANTHROPIC_API_KEY`. A retired model ID such as `claude-3-5-sonnet-20241022` fails with `AI_MODEL_UNAVAILABLE` and every reply goes to staff; check Anthropic's [model deprecations](https://platform.claude.com/docs/en/about-claude/model-deprecations) page before changing it. `claude-sonnet-5-5` is a current model (retirement not sooner than September 28, 2027); on a refusal the API retries on a fallback model, and if that also refuses the conversation goes to staff. Before the first Claude reply, apply `006_anthropic_usage.sql` (see "Production database migrations"): without it, recording Claude usage fails and every reply goes to staff. Check the key and model for free with `npm run ai:check` (`-- --paid` sends one tiny request). `AI_AUTO_REPLY_ENABLED` still decides whether any AI answers; keep it `false` until staging is verified.
 - `VERCEL_PROXY_SECRET`: at least 32 printable characters, no spaces. Generate one on a trusted machine with `openssl rand -base64 48`. Never commit it, and never paste it into chat, tickets or logs.
 
 ### Vercel (dashboard and proxy)
@@ -324,7 +324,7 @@ From the server itself: `curl -f http://127.0.0.1:4000/api/health`
 - [ ] HTTPS working
 - [ ] Firewall allows only SSH, 80 and 443; PostgreSQL not public
 - [ ] Automated database backups, with a restore tested
-- [ ] Spend limit set for the selected AI provider (OpenAI or Anthropic)
+- [ ] Spend limit set in the Anthropic Console
 - [ ] Retention policy decided
 
 ## Credentials needed later
@@ -333,8 +333,7 @@ All optional until the matching integration is built. Leave them blank for now.
 
 | Variables | Where to get them | Used for |
 | --- | --- | --- |
-| `AI_PROVIDER`, `ANTHROPIC_API_KEY`, `ANTHROPIC_MODEL` | Anthropic Console (API keys); model `claude-sonnet-5-5` | AI replies with Claude (`AI_PROVIDER=anthropic`) |
-| `OPENAI_API_KEY`, `OPENAI_MODEL` | OpenAI platform account | AI replies with OpenAI (`AI_PROVIDER` blank or `openai`) |
+| `ANTHROPIC_API_KEY`, `ANTHROPIC_MODEL` | Anthropic Console (API keys); model `claude-sonnet-5-5` | AI replies with Claude |
 | `WHATSAPP_ACCESS_TOKEN`, `WHATSAPP_PHONE_NUMBER_ID`, `WHATSAPP_BUSINESS_ACCOUNT_ID` | Meta developer app and WhatsApp Business Account. See [whatsapp-setup.md](whatsapp-setup.md) | Sending messages |
 | `WHATSAPP_VERIFY_TOKEN` | A random string you create | Webhook handshake |
 | `WHATSAPP_APP_SECRET` (added with the webhook on Day 3) | Meta app settings | Verifying webhook signatures |

@@ -150,9 +150,9 @@ describe('staff account rules', () => {
 
 describe('environment validation', () => {
   it('allows blank integration credentials outside production', () => {
-    const parsed = parseEnv({ NODE_ENV: 'development', DATABASE_URL: '', OPENAI_API_KEY: '' });
+    const parsed = parseEnv({ NODE_ENV: 'development', DATABASE_URL: '', ANTHROPIC_API_KEY: '' });
     assert.equal(parsed.DATABASE_URL, undefined);
-    assert.equal(parsed.OPENAI_API_KEY, undefined);
+    assert.equal(parsed.ANTHROPIC_API_KEY, undefined);
     assert.equal(parsed.PORT, 4000);
   });
 
@@ -436,7 +436,7 @@ describe('with PostgreSQL', { skip: !testDatabaseUrl }, () => {
         [customer],
       );
       await pool!.query(
-        `INSERT INTO usage_logs (provider, operation, model, input_tokens, output_tokens, estimated_cost) VALUES ('openai', 'reply', 'm', 1500, 300, 0.01)`,
+        `INSERT INTO usage_logs (provider, operation, model, input_tokens, output_tokens, estimated_cost) VALUES ('anthropic', 'reply', 'm', 1500, 300, 0.01)`,
       );
 
       const conversations = await get('/conversations');

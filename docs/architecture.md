@@ -26,7 +26,7 @@ flowchart LR
   api --> whatsapp & conversations & leads & booking
   conversations --> ai
   ai --> knowledge
-  ai <--> openai[OpenAI API]
+  ai <--> anthropic[Anthropic Claude API]
   booking --> calendar
   calendar <--> gcal[Google Calendar API]
   conversations & leads & booking & knowledge --> db[(PostgreSQL)]
@@ -56,7 +56,7 @@ flowchart LR
 | Dashboard pages | **Implemented, verified in a browser** | Business Information and Services are editable; the rest are read-only |
 | Lead capture and status updates | Pending | Placeholder returns `INTEGRATION_PENDING` |
 | Availability, booking, rescheduling, cancelling | Pending | Same |
-| WhatsApp, OpenAI, Google Calendar | **Pending, not connected** | Interfaces only; no network calls exist |
+| WhatsApp, Anthropic Claude, Google Calendar | **Pending, not connected** | Interfaces only; no network calls exist |
 | Staff management in the dashboard, password change | Pending | Use `npm run staff:create` and `npm run staff:reset-password` for now |
 | Mock functionality | **None in the app** | Test fixtures exist only in `backend/test` and are removed after use |
 
@@ -70,7 +70,7 @@ sequenceDiagram
   participant W as WhatsApp API
   participant B as Backend
   participant D as PostgreSQL
-  participant A as OpenAI
+  participant A as Anthropic Claude
   C->>W: Sends message
   W->>B: POST webhook
   B->>B: Verify signature on raw body

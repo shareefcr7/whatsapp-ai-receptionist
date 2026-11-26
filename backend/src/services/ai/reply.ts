@@ -102,7 +102,7 @@ const handOver = (conversationId: string, reason: string) =>
   );
 
 /**
- * Reserves one AI call (either provider) against the rolling 24-hour limits by inserting its usage_logs row up front. A global
+ * Reserves one AI call against the rolling 24-hour limits by inserting its usage_logs row up front. A global
  * advisory lock makes count-and-insert atomic, so concurrent requests (on any server) cannot overshoot.
  */
 function reserveAiCall(conversationId: string): Promise<{ usageId: string } | { limit: 'customer' | 'daily' }> {
@@ -113,6 +113,7 @@ function reserveAiCall(conversationId: string): Promise<{ usageId: string } | { 
       `SELECT count(*)::int AS total,
               count(*) FILTER (WHERE cv.customer_id = (SELECT customer_id FROM conversations WHERE id = $1))::int AS customer
        FROM usage_logs u LEFT JOIN conversations cv ON cv.id = u.conversation_id
+       -- 'openai': rows recorded before Claude became the only provider still count while inside the window.
        WHERE u.provider IN ('openai', 'anthropic') AND u.occurred_at > clock_timestamp() - interval '24 hours'`,
       [conversationId],
     );

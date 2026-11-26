@@ -1,5 +1,5 @@
 // Regression tests for the test-database hygiene helper (test/helpers/db-hygiene.ts): recovery after interrupted
-// runs and ordinary failures. Needs TEST_DATABASE_URL (a DISPOSABLE database). No Meta or OpenAI calls.
+// runs and ordinary failures. Needs TEST_DATABASE_URL (a DISPOSABLE database). No Meta or Anthropic calls.
 import assert from 'node:assert/strict';
 import { after, before, describe, it } from 'node:test';
 import type { TestContext } from 'node:test';
@@ -162,7 +162,7 @@ describe('test database hygiene (database)', { skip: !testDatabaseUrl }, () => {
       [cid, staffId],
     );
     await q(`INSERT INTO conversation_events (conversation_id, staff_id, action, message_id) VALUES ($1, $2, 'staff_reply', $3)`, [cid, staffId, mid]);
-    await q(`INSERT INTO usage_logs (provider, operation, conversation_id) VALUES ('openai', 'chat_completion', $1)`, [cid]);
+    await q(`INSERT INTO usage_logs (provider, operation, conversation_id) VALUES ('anthropic', 'chat_completion', $1)`, [cid]);
     // 3. Rows outside the test namespaces.
     await q(`INSERT INTO customers (phone_number) VALUES ($1) ON CONFLICT DO NOTHING`, [KEEP_PHONE]);
     await q(`INSERT INTO staff_users (email, full_name) VALUES ($1, 'Owner') ON CONFLICT DO NOTHING`, [KEEP_EMAIL]);

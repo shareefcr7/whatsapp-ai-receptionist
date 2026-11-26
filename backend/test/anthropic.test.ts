@@ -1,12 +1,12 @@
-// Anthropic Claude as the AI provider. Mocks fetch: nothing contacts Anthropic or OpenAI, and nothing is billed.
+// Anthropic Claude, the only AI provider. Mocks fetch: nothing contacts Anthropic, and nothing is billed.
 import assert from 'node:assert/strict';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 
 const KEY = 'sk-ant-test-not-a-real-key';
 Object.assign(process.env, { NODE_ENV: 'test', DATABASE_URL: '', AI_PROVIDER: 'anthropic', ANTHROPIC_API_KEY: KEY, ANTHROPIC_MODEL: '' });
-for (const name of ['OPENAI_API_KEY', 'ANTHROPIC_BASE_URL', 'ANTHROPIC_AUTH_TOKEN']) delete process.env[name];
+for (const name of ['ANTHROPIC_BASE_URL', 'ANTHROPIC_AUTH_TOKEN']) delete process.env[name];
 const { env, parseEnv } = await import('../src/config/env.ts');
-const { aiProvider, aiService } = await import('../src/services/ai/index.ts');
+const { aiProvider, aiService, systemPrompt } = await import('../src/services/ai/index.ts');
 const { integrationStatus } = await import('../src/services/integrations.ts');
 
 interface Call {
@@ -28,7 +28,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   globalThis.fetch = realFetch;
-  Object.assign(env, { AI_PROVIDER: 'anthropic', ANTHROPIC_API_KEY: KEY, ANTHROPIC_MODEL: 'claude-sonnet-5-5', OPENAI_API_KEY: undefined });
+  Object.assign(env, { ANTHROPIC_API_KEY: KEY, ANTHROPIC_MODEL: 'claude-sonnet-5-5' });
 });
 
 // retry-after-ms: 0 keeps the SDK's automatic retries instant.
@@ -41,14 +41,16 @@ const failure = (status: number, type: string) => reply(status, { type: 'error',
 type History = Parameters<typeof aiService.generateReply>[0]['history'];
 const ask = (history: History = [{ role: 'customer', content: 'hi' }]) => aiService.generateReply({ conversationId: 'c', businessKnowledge: 'Hours: 9-5', history });
 
-describe('Anthropic provider selection and configuration', () => {
-  it('AI_PROVIDER picks the provider; blank stays openai so existing deployments keep their behaviour', () => {
-    assert.equal(parseEnv({}).AI_PROVIDER, 'openai');
-    assert.equal(parseEnv({ AI_PROVIDER: '' }).AI_PROVIDER, 'openai');
-    assert.equal(parseEnv({ AI_PROVIDER: '  ' }).AI_PROVIDER, 'openai');
+describe('Anthropic configuration', () => {
+  it('Anthropic is the only provider; any other AI_PROVIDER fails startup', () => {
+    assert.equal(parseEnv({}).AI_PROVIDER, 'anthropic');
+    assert.equal(parseEnv({ AI_PROVIDER: '' }).AI_PROVIDER, 'anthropic');
+    assert.equal(parseEnv({ AI_PROVIDER: '  ' }).AI_PROVIDER, 'anthropic');
     assert.equal(parseEnv({ AI_AUTO_REPLY_ENABLED: '  ' }).AI_AUTO_REPLY_ENABLED, false);
     assert.equal(parseEnv({ AI_PROVIDER: ' Anthropic ' }).AI_PROVIDER, 'anthropic');
-    assert.throws(() => parseEnv({ AI_PROVIDER: 'claude' }), /AI_PROVIDER: must be "openai" or "anthropic"/);
+    for (const other of ['openai', 'claude']) assert.throws(() => parseEnv({ AI_PROVIDER: other }), /AI_PROVIDER: must be "anthropic"/);
+    // OpenAI settings are no longer read: a leftover key is ignored, not used.
+    assert.ok(!('OPENAI_API_KEY' in parseEnv({ OPENAI_API_KEY: 'sk-leftover' })));
     assert.equal(parseEnv({}).ANTHROPIC_MODEL, 'claude-sonnet-5-5');
     assert.equal(parseEnv({ ANTHROPIC_MODEL: '' }).ANTHROPIC_MODEL, 'claude-sonnet-5-5');
     assert.equal(parseEnv({ ANTHROPIC_MODEL: 'claude-haiku-5-5' }).ANTHROPIC_MODEL, 'claude-haiku-5-5');
@@ -56,7 +58,21 @@ describe('Anthropic provider selection and configuration', () => {
     assert.deepEqual(aiProvider(), { provider: 'anthropic', model: 'claude-sonnet-5-5' });
   });
 
-  it('the dashboard status reports the selected provider, its model and its key only', () => {
+  it('auto-reply cannot be switched on without ANTHROPIC_API_KEY', () => {
+    assert.throws(() => parseEnv({ AI_AUTO_REPLY_ENABLED: 'true' }), /ANTHROPIC_API_KEY: is required when AI_AUTO_REPLY_ENABLED=true/);
+    assert.throws(() => parseEnv({ AI_AUTO_REPLY_ENABLED: 'true', ANTHROPIC_API_KEY: '' }), /ANTHROPIC_API_KEY/);
+    assert.equal(parseEnv({ AI_AUTO_REPLY_ENABLED: 'true', ANTHROPIC_API_KEY: KEY }).AI_AUTO_REPLY_ENABLED, true);
+    assert.equal(parseEnv({ AI_AUTO_REPLY_ENABLED: 'false' }).ANTHROPIC_API_KEY, undefined); // off: the key may be absent
+  });
+
+  it('the system prompt forbids invented facts and booking confirmations', () => {
+    const prompt = systemPrompt('');
+    assert.match(prompt, /Never invent/);
+    assert.match(prompt, /Never say a booking is confirmed/);
+    assert.match(prompt, /\(none published yet\)/);
+  });
+
+  it('the dashboard status reports Claude, its model and whether its key is set', () => {
     assert.deepEqual(integrationStatus().ai, {
       implementation: 'ready', credentials: 'present_untested', connected: false, provider: 'anthropic', model: 'claude-sonnet-5-5',
     });
@@ -65,25 +81,6 @@ describe('Anthropic provider selection and configuration', () => {
     env.ANTHROPIC_API_KEY = undefined;
     assert.equal(integrationStatus().ai.credentials, 'missing');
     assert.ok(!JSON.stringify(integrationStatus()).includes(KEY));
-  });
-
-  it('a key for the other provider never makes the selected one look configured', () => {
-    const OPENAI_KEY = 'sk-openai-test-not-a-real-key';
-    // Anthropic selected, only an OpenAI key: still Anthropic, still missing.
-    Object.assign(env, { ANTHROPIC_API_KEY: undefined, OPENAI_API_KEY: OPENAI_KEY });
-    assert.deepEqual(
-      (({ provider, credentials }) => ({ provider, credentials }))(integrationStatus().ai),
-      { provider: 'anthropic', credentials: 'missing' },
-    );
-    // OpenAI selected: its own key decides, and the model is OpenAI's.
-    Object.assign(env, { AI_PROVIDER: 'openai', ANTHROPIC_API_KEY: KEY });
-    assert.deepEqual(integrationStatus().ai, {
-      implementation: 'ready', credentials: 'present_untested', connected: false, provider: 'openai', model: env.OPENAI_MODEL,
-    });
-    env.OPENAI_API_KEY = undefined;
-    assert.equal(integrationStatus().ai.credentials, 'missing'); // the Anthropic key does not count
-    assert.ok(!JSON.stringify(integrationStatus()).includes(KEY));
-    assert.ok(!JSON.stringify(integrationStatus()).includes(OPENAI_KEY));
   });
 });
 
@@ -140,6 +137,8 @@ describe('Anthropic replies (fetch mocked)', () => {
   it('strips the handover marker, and hands over on an empty reply, a refusal or a reply cut off at max_tokens', async () => {
     answer = message([text('A team member will help.\n[HANDOVER]')]);
     assert.deepEqual([(await ask()).text, (await ask()).requestsHandover], ['A team member will help.', true]);
+    answer = message([text('[HANDOVER] Someone will call you.\n[HANDOVER]')]);
+    assert.equal((await ask()).text, 'Someone will call you.'); // every marker removed, not just the first
     answer = message([]);
     assert.equal((await ask()).requestsHandover, true);
     answer = message([text('partial')], { stop_reason: 'refusal', stop_details: { type: 'refusal', category: null, explanation: null } });
@@ -186,12 +185,6 @@ describe('Anthropic replies (fetch mocked)', () => {
   it('without ANTHROPIC_API_KEY it refuses before any request', async () => {
     env.ANTHROPIC_API_KEY = undefined;
     await assert.rejects(ask(), { code: 'AI_NOT_CONFIGURED', message: 'ANTHROPIC_API_KEY is not set.' });
-    assert.equal(calls.length, 0);
-  });
-
-  it('AI_PROVIDER=openai never reaches Anthropic', async () => {
-    env.AI_PROVIDER = 'openai';
-    await assert.rejects(ask(), { code: 'AI_NOT_CONFIGURED', message: 'OPENAI_API_KEY is not set.' });
     assert.equal(calls.length, 0);
   });
 });

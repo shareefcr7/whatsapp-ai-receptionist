@@ -133,7 +133,7 @@ export interface ApiIndex {
   environment: string;
   integrations: Record<'whatsapp' | 'googleCalendar', IntegrationStatus> & {
     // Optional: an older backend (mid-deploy) sends no `ai` entry, or one without `model`.
-    ai?: IntegrationStatus & { provider: 'openai' | 'anthropic'; model?: string };
+    ai?: IntegrationStatus & { provider: 'anthropic'; model?: string };
   };
 }
 
