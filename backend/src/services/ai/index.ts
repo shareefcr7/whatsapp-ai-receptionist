@@ -1,9 +1,8 @@
 import { env } from '../../config/env.ts';
 import { query } from '../../database/pool.ts';
-import { AppError } from '../../types/errors.ts';
 import { knowledgeService } from '../knowledge/index.ts';
+import { anthropicReply } from './anthropic.ts';
 
-const API_URL = 'https://api.openai.com/v1/chat/completions';
 const HANDOVER = '[HANDOVER]';
 
 export interface AiReplyRequest {
@@ -60,51 +59,22 @@ export async function loadBusinessKnowledge(): Promise<string> {
   return lines.join('\n');
 }
 
-/** Maps OpenAI failures to safe messages. The response body is never echoed: it can quote the key. */
-export function openAiError(status: number, error: { code?: string; type?: string } = {}): AppError {
-  const quota = [error.code, error.type].some((v) => v === 'insufficient_quota' || v === 'credit_balance_exhausted');
-  if (status === 401) return new AppError(502, 'AI_AUTH_FAILED', 'OpenAI rejected the API key.');
-  if (status === 429 && quota) return new AppError(503, 'AI_NO_CREDITS', 'OpenAI account has no credits left. Check billing.');
-  if (status === 429) return new AppError(503, 'AI_RATE_LIMITED', 'OpenAI rate limit reached. Try again shortly.');
-  if (status === 404) return new AppError(502, 'AI_MODEL_UNAVAILABLE', `OpenAI model "${env.OPENAI_MODEL}" is not available to this key.`);
-  return new AppError(502, 'AI_ERROR', `OpenAI request failed (HTTP ${status}).`);
+/** Claude's answer before the handover marker is read. */
+export interface RawReply {
+  raw: string;
+  model: string;
+  inputTokens: number;
+  outputTokens: number;
 }
 
+/** The provider and model recorded in usage_logs. Read per call, never cached. */
+export const aiProvider = () => ({ provider: 'anthropic' as const, model: env.ANTHROPIC_MODEL });
+
+/** Reads the handover marker from Claude's answer. */
 export const aiService: AiService = {
-  async generateReply({ history, businessKnowledge }) {
-    if (!env.OPENAI_API_KEY) throw new AppError(503, 'AI_NOT_CONFIGURED', 'OPENAI_API_KEY is not set.');
-    let res: Response;
-    try {
-      res = await fetch(API_URL, {
-        method: 'POST',
-        headers: { Authorization: `Bearer ${env.OPENAI_API_KEY}`, 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          model: env.OPENAI_MODEL,
-          max_completion_tokens: 400,
-          messages: [
-            { role: 'system', content: systemPrompt(businessKnowledge) },
-            ...history.map((m) => ({ role: m.role === 'customer' ? 'user' : 'assistant', content: m.content })),
-          ],
-        }),
-        signal: AbortSignal.timeout(30_000),
-      });
-    } catch {
-      throw new AppError(503, 'AI_UNREACHABLE', 'Could not reach OpenAI (network error or timeout).');
-    }
-    const body = (await res.json().catch(() => ({}))) as {
-      error?: { code?: string; type?: string };
-      model?: string;
-      choices?: { message?: { content?: string | null } }[];
-      usage?: { prompt_tokens?: number; completion_tokens?: number };
-    };
-    if (!res.ok) throw openAiError(res.status, body.error);
-    const raw = body.choices?.[0]?.message?.content ?? '';
-    return {
-      text: raw.replace(HANDOVER, '').trim(),
-      model: body.model ?? env.OPENAI_MODEL,
-      inputTokens: body.usage?.prompt_tokens ?? 0,
-      outputTokens: body.usage?.completion_tokens ?? 0,
-      requestsHandover: raw.includes(HANDOVER) || !raw.trim(),
-    };
+  async generateReply(request) {
+    const system = systemPrompt(request.businessKnowledge);
+    const { raw, ...rest } = await anthropicReply(system, request);
+    return { text: raw.replaceAll(HANDOVER, '').trim(), ...rest, requestsHandover: raw.includes(HANDOVER) || !raw.trim() };
   },
 };

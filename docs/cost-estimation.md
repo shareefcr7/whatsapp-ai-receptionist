@@ -6,13 +6,13 @@ Planning estimate only. **No subscription or purchase is authorized or implied.*
 
 | Category | Monthly estimate | Confidence |
 | --- | --- | --- |
-| OpenAI API | **$1.95 to $6.75**, depending on model | Verified list prices, assumed token counts |
+| Anthropic Claude API | **Pending**: token volume below × current price for the configured model | Assumed token counts; no price recorded here |
 | WhatsApp messaging | **9,000 billable messages × market rate, plus templates** | Rule verified, **rate pending** |
 | Hosting | **Pending** | $0 extra only if an existing VPS has spare capacity |
 | Database | **Pending** | $0 extra if self-hosted on that VPS; backups still need storage |
 | Google Calendar API | **$0 expected** | Verified, well under the limits |
 
-No total is given, because two categories have no verified price yet.
+No total is given, because several categories have no verified price yet.
 
 **Main finding:** WhatsApp, not AI, may be the largest variable cost. Since 1 October 2026, Meta charges for service messages beyond 1,000 a month per number, so the common assumption that replies inside the 24-hour window are free no longer holds.
 
@@ -30,31 +30,16 @@ No total is given, because two categories have no verified price yet.
 
 These are the initial planning figures, not measurements. Conversation history grows input tokens as a chat gets longer, so replace them with `usage_logs` data once live.
 
-## OpenAI API
+## Anthropic Claude API
 
-**Formula**
+Replies use `ANTHROPIC_MODEL` (default `claude-sonnet-5-5`). No price is recorded here: take the current per-token prices for that model from [Anthropic's pricing page](https://www.anthropic.com/pricing) when budgeting.
 
 ```text
 monthly cost = (input tokens ÷ 1,000,000 × input price) + (output tokens ÷ 1,000,000 × output price)
              = (15 × input price) + (3 × output price)
 ```
 
-**Comparison** (standard tier, USD per 1M tokens)
-
-| Model | Input | Cached input | Output | Input cost | Output cost | **Monthly** |
-| --- | --- | --- | --- | --- | --- | --- |
-| `gpt-5-nano` | $0.05 | $0.005 | $0.40 | $0.75 | $1.20 | **$1.95** |
-| `gpt-6-luna` | $0.10 | $0.01 | $0.50 | $1.50 | $1.50 | **$3.00** |
-| `gpt-4o-mini` | $0.15 | $0.075 | $0.60 | $2.25 | $1.80 | **$4.05** |
-| `gpt-5.4-nano` | $0.20 | $0.02 | $1.25 | $3.00 | $3.75 | **$6.75** |
-
-Source: [OpenAI API pricing](https://developers.openai.com/api/docs/pricing).
-
-**Sensitivity**
-- **Caching:** if half of input tokens were billed at the cached rate, `gpt-6-luna` falls from $3.00 to $2.33 (7.5 × $0.10 + 7.5 × $0.01 + 3 × $0.50). The share achieved is unknown until tested.
-- **Larger context:** doubling to 3,000 input tokens per response takes `gpt-6-luna` to $4.50 (30 × $0.10 + 3 × $0.50).
-
-**Recommendation:** test `gpt-6-luna` and `gpt-5-nano` first. They are the two cheapest here and the difference is about $1 a month, so choose on reply quality, not price. Quality has not been tested for any model. Run the evaluation on Day 4 with real customer questions.
+Once live, replace the assumptions with real token counts: every Claude call is recorded in `usage_logs` and shown on the dashboard's Usage & Costs page. Set a spend limit in the Anthropic Console before the first production call.
 
 ## WhatsApp messaging
 
@@ -77,7 +62,7 @@ monthly cost = (max(0, 10,000 − 1,000) × service rate) + (templates sent × t
 2. **Service and utility rates** for that country. Meta's rate cards are downloadable, but I could not read the figures automatically, and third-party articles disagree with each other, so none are used here. Check the [rate cards](https://developers.facebook.com/docs/whatsapp/pricing#rate-cards).
 3. **Templates per month.** For example, one confirmation and one reminder per booking means 2 × monthly bookings.
 
-**Scale only, not a budget figure:** Meta's page uses 0.68¢ per message as a comparison point, based on utility and authentication rates in Brazil. At that rate, 9,000 messages would be $61.20 a month, about 9 to 31 times the AI cost above. Your market's rate may differ considerably.
+**Scale only, not a budget figure:** Meta's page uses 0.68¢ per message as a comparison point, based on utility and authentication rates in Brazil. At that rate, 9,000 messages would be $61.20 a month. Your market's rate may differ considerably.
 
 **To reduce it:** combine AI text into one message rather than several, and answer fully in fewer turns.
 

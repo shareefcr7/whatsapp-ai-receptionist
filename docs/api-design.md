@@ -52,12 +52,22 @@ A database that is configured but failing returns an error (503), not an empty r
 | `GET /api/conversations` | Paginated conversations with last message | 200, 400, 401, 503 |
 | `GET /api/leads` | Paginated leads | 200, 400, 401, 503 |
 | `GET /api/appointments` | Paginated appointments, latest first | 200, 400, 401, 503 |
+| `GET /api/appointments/availability?serviceId&day` or `?serviceId&from&to` | Free slots (`[{start, end}]`, UTC instants) that fit the service: in one business-local day (`day=YYYY-MM-DD`, Asia/Kolkata) or a window of up to 14 days. Slots step every 30 minutes from opening time, end by closing time, and start at most 14 days ahead. Excludes live (pending or confirmed) appointments and, when connected, Google Calendar busy times, both widened by the buffer. With no opening hours saved, any time of day on a 30-minute grid | 200, 400, 401, 404, 503 |
+| `POST /api/appointments` | Staff books an appointment. Body `status`: `pending` (a customer request: holds the slot, no Calendar event) or `confirmed` (the default; creates a Calendar event when connected). Refused outside opening hours, on Sundays or closed dates (`OUTSIDE_OPENING_HOURS`), off the 30-minute grid (`NOT_A_SLOT`), more than 14 days ahead (`TOO_FAR_AHEAD`), or when it overlaps a live appointment plus buffer (`SLOT_TAKEN`) or a Calendar busy time (`SLOT_BUSY_IN_CALENDAR`). Sends no WhatsApp message | 201, 400, 401, 404, 409, 502, 503 |
+| `POST /api/appointments/:id/confirm` | Any staff member confirms a pending appointment. Checks the slot again (all the booking rules), then creates its Calendar event when connected and records who confirmed it and when. On failure it stays pending. `NOT_PENDING` if it is already confirmed | 200, 400, 401, 404, 409, 502, 503 |
+| `POST /api/appointments/:id/reschedule` | Moves a live appointment, keeping the service duration, and its Calendar event if it has one. Same rules as booking | 200, 400, 401, 404, 409, 502, 503 |
+| `POST /api/appointments/:id/cancel` | Cancels a live appointment and deletes its Calendar event | 200, 400, 401, 404, 409, 502, 503 |
 | `GET /api/usage` | Month-to-date totals from `usage_logs`. Added for the Usage & Costs page | 200, 401, 503 |
 | `GET /api/business-info` | `profile`, `entries` (policies, FAQs) and `services` | 200, 401, 503 |
 | `PUT /api/business-info/profile` | Admin. Replaces the whole profile at once. A blank optional field removes that detail | 200, 400, 401, 403, 503 |
 | `POST /api/business-info/entries` | Admin. Adds a policy, FAQ or general entry | 201, 400, 401, 403, 503 |
 | `PUT /api/business-info/entries/:id` | Admin. Replaces an entry | 200, 400, 401, 403, 404, 503 |
 | `DELETE /api/business-info/entries/:id` | Admin. Deletes an entry | 200, 400, 401, 403, 404, 503 |
+| `GET /api/schedule` | `timezone` (Asia/Kolkata), `slotMinutes` (30), `maxAdvanceDays` (14), `bufferMinutes`, `hoursConfigured`, `weeklyHours` (`[{weekday 1-7 ISO, opensAt "HH:MM", closesAt}]`), `closedDates` (today onwards, `[{day, reason}]`) | 200, 401, 503 |
+| `PUT /api/schedule/hours` | Admin. Body `{hours: [...]}` replaces the whole week; a weekday left out is closed. An empty list switches enforcement off | 200, 400, 401, 403, 503 |
+| `PUT /api/schedule/settings` | Admin. Body `{bufferMinutes}`: 0 to 240, a multiple of 5 | 200, 400, 401, 403, 503 |
+| `POST /api/schedule/closed-dates` | Admin. Body `{day: "YYYY-MM-DD", reason?}` closes a whole business-local day. `ALREADY_CLOSED` if it is | 201, 400, 401, 403, 409, 503 |
+| `DELETE /api/schedule/closed-dates/:day` | Admin. Opens the day again | 200, 400, 401, 403, 404, 503 |
 | `GET /api/services` | Paginated services, by name | 200, 400, 401, 503 |
 | `POST /api/services` | Admin. Adds a service | 201, 400, 401, 403, 409, 503 |
 | `PUT /api/services/:id` | Admin. Replaces a service | 200, 400, 401, 403, 404, 409, 503 |
@@ -71,6 +81,8 @@ Unknown fields are rejected. Text is trimmed.
 | --- | --- |
 | Profile | `name` (required, up to 200), `description` (up to 2000), `address` (up to 500), `phone`, `email`, `website` (http or https), `workingHours` (free text, up to 1000), `isPublished` |
 | Entry | `category` (`policy`, `faq`, `general`), `title` (up to 200), `content` (up to 5000), `isPublished` (default `false`) |
+| Booking | `serviceId` (active service), `startsAt` (ISO date-time with offset, in the future), `customerPhone` (E.164, such as `+971501234567`), `customerName` (up to 200), `notes` (up to 2000) |
+| Reschedule | `startsAt` (ISO date-time with offset, in the future) |
 | Service | `name` (required, unique, up to 120), `description`, `durationMinutes` (integer, 1 to 1440), `priceAmount` (string such as `"25.50"`, or null), `currency` (3 letters, required with a price), `isActive` (default `true`) |
 
 `isPublished` marks what the AI may use once it exists. The profile and entries are stored as `business_info` rows; profile rows use the category `profile`.
@@ -122,5 +134,4 @@ Unknown parameters are rejected.
 | `GET /api/conversations/:id/messages` | Conversation thread |
 | `POST /api/conversations/:id/handover` | Take over from or return to the AI |
 | `POST /api/leads`, `PATCH /api/leads/:id` | Lead management |
-| `GET /api/appointments/availability` | Open slots |
-| `POST /api/appointments`, `PATCH /api/appointments/:id` | Book, reschedule, cancel |
+| AI booking (Claude tools calling the appointment endpoints above) | The AI hands booking requests to staff until then |

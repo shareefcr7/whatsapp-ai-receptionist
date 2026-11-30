@@ -1,6 +1,7 @@
 import {
   Building2,
   CalendarDays,
+  Clock,
   Coins,
   LayoutDashboard,
   LogOut,
@@ -25,6 +26,7 @@ const NAV = [
   { to: '/appointments', label: 'Appointments', icon: CalendarDays },
   { to: '/business-information', label: 'Business Information', icon: Building2 },
   { to: '/services', label: 'Services', icon: Tags },
+  { to: '/opening-hours', label: 'Opening Hours', icon: Clock },
   { to: '/usage-costs', label: 'Usage & Costs', icon: Coins },
   { to: '/settings', label: 'Settings', icon: Settings },
 ];
@@ -71,7 +73,8 @@ export function Layout() {
   const { api, database } = useSystemStatus();
   const { staff, signOut } = useAuth();
   const [signOutFailed, setSignOutFailed] = useState(false);
-  const title = NAV.find((item) => item.to === pathname)?.label ?? 'Not found';
+  // A sub-page such as /conversations/:id takes its section's title.
+  const title = NAV.find((item) => item.to === pathname || (item.to !== '/' && pathname.startsWith(`${item.to}/`)))?.label ?? 'Not found';
 
   useEffect(() => setMenuOpen(false), [pathname]);
 

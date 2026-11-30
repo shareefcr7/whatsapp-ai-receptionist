@@ -15,7 +15,7 @@ PostgreSQL connected. Staff login with server-side sessions and admin and agent 
 | Phase | Work | Needs from the business |
 | --- | --- | --- |
 | **Day 3: WhatsApp inbound** | Webhook verification and signature checks, `webhook_events` inbox, save customers and messages, dashboard message thread | Everything listed in [whatsapp-setup.md](whatsapp-setup.md), including the app secret and a public HTTPS URL (a tunnel works for testing) |
-| **Day 4: AI replies** | OpenAI service, prompt built from published knowledge, send replies, record `usage_logs`, evaluate candidate models against real questions | OpenAI API key with a spend limit, sample customer questions |
+| **Day 4: AI replies** | Anthropic Claude service, prompt built from published knowledge, send replies, record `usage_logs`, evaluate replies against real questions | Anthropic API key with a spend limit, sample customer questions |
 | **Day 5: Leads and handover** | Capture leads from conversations, handover rules, staff replies from the dashboard, stop AI during human handling | Handover rules, staff list |
 | **Day 6: Booking** | Availability, book, reschedule and cancel, Google Calendar sync | Google Cloud project, calendar to use, working hours and service durations |
 | **Day 7: Reminders and launch** | Approved utility templates, confirmations and reminders, opt-out handling, retention policy, deployment, monitoring and backups | Hosting decision, approved templates, Meta business verification |
@@ -23,7 +23,7 @@ PostgreSQL connected. Staff login with server-side sessions and admin and agent 
 ## Rules of the road
 
 - An integration counts as working only after a real test against the provider.
-- Set a hard spend limit on OpenAI before the first production call.
+- Set a hard spend limit in the Anthropic Console before the first production call.
 - Every new query needs a test against real PostgreSQL. Run with `TEST_DATABASE_URL` set.
 - Schema changes get a new numbered migration, never an edit to an applied one. Update `database/schema.sql` in the same change.
 

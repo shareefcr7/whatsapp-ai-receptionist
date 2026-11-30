@@ -33,6 +33,12 @@ function classify(err: unknown): { status: number; code: string; message: string
   return { status: 500, code: 'INTERNAL_ERROR', message: 'Something went wrong.' };
 }
 
+/** A PostgreSQL error's five-character SQLSTATE (e.g. 22P05), or null for any other error. */
+const sqlStateOf = (err: unknown): string | null => {
+  const code = (err as { code?: unknown } | null)?.code;
+  return typeof code === 'string' && /^[0-9A-Z]{5}$/.test(code) ? code : null;
+};
+
 export const notFound: RequestHandler = (req, _res, next) => {
   next(new AppError(404, 'NOT_FOUND', `No route for ${req.method} ${req.path}`));
 };
@@ -45,7 +51,11 @@ export const errorHandler: ErrorRequestHandler = (err, req, res, next) => {
   if (err instanceof AppError) {
     if (status >= 500 && status !== 503) console.error(`${req.method} ${req.path} -> ${error.code}: ${err.message}`);
   } else if (status >= 500) {
-    console.error(`${req.method} ${req.path} -> ${error.code}:`, err);
+    // A database error's message, detail and context can quote row values (phone numbers, message text, payloads):
+    // only its SQLSTATE is logged. Other errors keep their stack for debugging.
+    const sqlState = sqlStateOf(err);
+    if (sqlState) console.error(`${req.method} ${req.path} -> ${error.code} (SQLSTATE ${sqlState})`);
+    else console.error(`${req.method} ${req.path} -> ${error.code}:`, err);
   }
   res.status(status).json({ success: false, error });
 };

@@ -4,7 +4,7 @@ import type { ApiIndex, GoogleCalendarStatus } from '../src/lib/api.ts';
 import { integrationItems } from '../src/lib/integrations.ts';
 
 const ready = { implementation: 'ready', credentials: 'present_untested', connected: false } as const;
-const index: ApiIndex = { name: 'API', environment: 'test', integrations: { whatsapp: ready, openai: ready, googleCalendar: ready } };
+const index: ApiIndex = { name: 'API', environment: 'test', integrations: { whatsapp: ready, ai: { ...ready, provider: 'anthropic' }, googleCalendar: ready } };
 const google = (over: Partial<GoogleCalendarStatus>): GoogleCalendarStatus => ({
   configured: true,
   missingConfig: [],
@@ -35,9 +35,26 @@ describe('integration status items', () => {
     assert.equal(integrationItems(undefined)[0]!.detail, 'Unknown');
   });
 
-  it('leaves WhatsApp and OpenAI unchanged', () => {
-    const [whatsapp, openai] = integrationItems(index, google({ status: 'connected' }));
+  it('leaves WhatsApp unchanged and names Claude as the AI provider', () => {
+    const [whatsapp, ai] = integrationItems(index, google({ status: 'connected' }));
     assert.equal(whatsapp!.detail, 'Built · not connected until Meta verifies the webhook');
-    assert.equal(openai!.detail, 'Built · not in use until WhatsApp is connected');
+    assert.deepEqual(ai, { label: 'AI replies (Claude)', tone: 'neutral', detail: 'Built · not in use until WhatsApp is connected' });
+    assert.equal(integrationItems(undefined)[1]!.label, 'AI replies');
+  });
+
+  const withAi = (ai: NonNullable<ApiIndex['integrations']['ai']>): ApiIndex => ({ ...index, integrations: { ...index.integrations, ai } });
+
+  it('shows the configured Claude model, and missing credentials', () => {
+    const claude = integrationItems(withAi({ ...ready, provider: 'anthropic', model: 'claude-sonnet-4-6' }))[1]!;
+    assert.deepEqual(claude, { label: 'AI replies (Claude · claude-sonnet-4-6)', tone: 'neutral', detail: 'Built · not in use until WhatsApp is connected' });
+    const missing = integrationItems(withAi({ ...ready, credentials: 'missing', provider: 'anthropic', model: 'claude-sonnet-4-6' }))[1]!;
+    assert.equal(missing.label, 'AI replies (Claude · claude-sonnet-4-6)');
+    assert.equal(missing.detail, 'Not connected · credentials missing');
+  });
+
+  it('an older backend without the ai entry shows Unknown instead of crashing', () => {
+    const { ai: _ai, ...rest } = index.integrations;
+    const [, ai] = integrationItems({ ...index, integrations: rest as ApiIndex['integrations'] });
+    assert.deepEqual(ai, { label: 'AI replies', tone: 'neutral', detail: 'Unknown' });
   });
 });

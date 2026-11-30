@@ -10,13 +10,23 @@ import { completeAuthorization, connectionStatus, disconnect, STATE_COOKIE, star
 import { catalogService } from '../services/catalog/index.ts';
 import { whatsAppService } from '../services/whatsapp/index.ts';
 import { processWebhook } from '../services/whatsapp/webhook.ts';
-import { conversationService } from '../services/conversations/index.ts';
+import { replyToMessages } from '../services/ai/reply.ts';
+import { changeConversation, conversationService, reactivateCustomer, staffReply, waitingForStaff } from '../services/conversations/index.ts';
+import type { ConversationAction } from '../services/conversations/index.ts';
 import { integrationStatus } from '../services/integrations.ts';
 import { knowledgeService } from '../services/knowledge/index.ts';
 import { leadService } from '../services/leads/index.ts';
+import { scheduleService } from '../services/schedule/index.ts';
 import {
   APPOINTMENT_STATUSES,
-  CONVERSATION_STATUSES,
+  availabilitySchema,
+  bookingSchema,
+  bookingSettingsSchema,
+  closedDateSchema,
+  dayParam,
+  openingHoursSchema,
+  rescheduleSchema,
+  CONVERSATION_FILTERS,
   entrySchema,
   idParam,
   LEAD_STATUSES,
@@ -25,6 +35,7 @@ import {
   profileSchema,
   SERVICE_STATUSES,
   serviceSchema,
+  staffReplySchema,
 } from '../types/api.ts';
 import type { DataState, ListQuery, Page } from '../types/api.ts';
 import { AppError } from '../types/errors.ts';
@@ -62,6 +73,14 @@ export const apiIndex: RequestHandler = (_req, res) => {
       '/api/conversations',
       '/api/leads',
       '/api/appointments',
+      '/api/appointments/availability',
+      '/api/appointments/:id/confirm',
+      '/api/appointments/:id/reschedule',
+      '/api/appointments/:id/cancel',
+      '/api/schedule',
+      '/api/schedule/hours',
+      '/api/schedule/settings',
+      '/api/schedule/closed-dates',
       '/api/auth/login',
       '/api/auth/logout',
       '/api/auth/me',
@@ -73,12 +92,16 @@ export const apiIndex: RequestHandler = (_req, res) => {
       '/api/integrations/google/status',
     ],
     integrations: integrationStatus(),
+    // Off: nothing answers customers automatically, so the dashboard shows open conversations as waiting for staff.
+    aiAutoReplyEnabled: env.AI_AUTO_REPLY_ENABLED,
   });
 };
 
 export const login: RequestHandler = async (req, res) => {
   const { email, password } = loginSchema.parse(req.body);
-  const { token, expiresAt, staff } = await startSession(email, password, req.ip ?? 'unknown');
+  // Set by requireProxy for every route but health and the webhook; never a forwarded header.
+  if (!req.clientIp) throw new AppError(403, 'PROXY_AUTH_REQUIRED', 'Use the dashboard address.');
+  const { token, expiresAt, staff } = await startSession(email, password, req.clientIp);
   res.set('Cache-Control', 'no-store');
   res.cookie(sessionCookie.name, token, sessionCookie.options(expiresAt));
   ok(res, staff);
@@ -115,9 +138,103 @@ export const databaseHealth: RequestHandler = async (_req, res) => {
   ok(res, { status: 'connected', serverVersion: rows[0]?.version, migrationsApplied: migrations ?? 0, latencyMs });
 };
 
-export const listConversations = listEndpoint(listQuerySchema(CONVERSATION_STATUSES), (q) => conversationService.list(q));
+export const listConversations = listEndpoint(listQuerySchema(CONVERSATION_FILTERS), (q) => conversationService.list(q));
+export const getConversation: RequestHandler = async (req, res) => {
+  ok(res, await conversationService.get(idParam.parse(req.params.id)));
+};
+
+// --- Staff handling of conversations. Any signed-in staff member; reactivating an opted-out customer is admin-only.
+
+/** Checked before reading the session: without a database there is no signed-in staff member. */
+const staffId = (res: Response): string => {
+  requirePool();
+  return res.locals.staff.id;
+};
+
+const conversationAction = (action: ConversationAction): RequestHandler => async (req, res) => {
+  const id = idParam.parse(req.params.id);
+  ok(res, await changeConversation(id, action, staffId(res)));
+};
+export const takeOverConversation = conversationAction('takeover');
+export const reopenConversation = conversationAction('reopen');
+export const closeConversation = conversationAction('close');
+
+export const replyToConversation: RequestHandler = async (req, res) => {
+  const id = idParam.parse(req.params.id);
+  const { text, clientMessageId } = staffReplySchema.parse(req.body);
+  const { replayed, ...message } = await staffReply(id, staffId(res), text, clientMessageId);
+  // 201 sent (200 when this repeats an earlier submission). 202 not confirmed, fresh or repeated: 'unknown' (it may
+  // have reached the customer) or 'queued' (still sending). Never a success code for an unconfirmed message.
+  const confirmed = ['sent', 'delivered', 'read'].includes(message.status);
+  res.status(!confirmed ? 202 : replayed ? 200 : 201);
+  ok(res, message);
+};
+
+export const reactivateConversationCustomer: RequestHandler = async (req, res) => {
+  const id = idParam.parse(req.params.id);
+  const result = await reactivateCustomer(id, staffId(res));
+  // IDs only: who restored messaging for which customer.
+  console.info(`Customer ${result.customerId} reactivated by staff ${staffId(res)}`);
+  ok(res, result);
+};
+
 export const listLeads = listEndpoint(listQuerySchema(LEAD_STATUSES), (q) => leadService.list(q));
 export const listAppointments = listEndpoint(listQuerySchema(APPOINTMENT_STATUSES), (q) => bookingService.list(q));
+
+// --- Staff booking. Any signed-in staff member; the AI does not book (it hands booking requests to staff).
+
+export const appointmentAvailability: RequestHandler = async (req, res) => {
+  const { serviceId, ...range } = availabilitySchema.parse(req.query);
+  requirePool();
+  ok(res, await bookingService.checkAvailability(serviceId, range));
+};
+
+export const bookAppointment: RequestHandler = async (req, res) => {
+  const input = bookingSchema.parse(req.body);
+  const appointment = await bookingService.book(input, staffId(res));
+  res.status(201);
+  ok(res, appointment);
+};
+
+export const rescheduleAppointment: RequestHandler = async (req, res) => {
+  const id = idParam.parse(req.params.id);
+  const { startsAt } = rescheduleSchema.parse(req.body);
+  ok(res, await bookingService.reschedule(id, startsAt, staffId(res)));
+};
+
+export const cancelAppointment: RequestHandler = async (req, res) => {
+  ok(res, await bookingService.cancel(idParam.parse(req.params.id), staffId(res)));
+};
+
+/** Staff confirmation of a pending request (any signed-in staff member). */
+export const confirmAppointment: RequestHandler = async (req, res) => {
+  ok(res, await bookingService.confirm(idParam.parse(req.params.id), staffId(res)));
+};
+
+// --- Opening hours, closed dates and the booking buffer. Any staff member reads; the routes make writes admin-only.
+
+export const getSchedule: RequestHandler = async (_req, res) => {
+  ok(res, await scheduleService.read());
+};
+
+export const saveOpeningHours: RequestHandler = async (req, res) => {
+  ok(res, await scheduleService.replaceHours(openingHoursSchema.parse(req.body), staffId(res)));
+};
+
+export const saveBookingSettings: RequestHandler = async (req, res) => {
+  ok(res, await scheduleService.setBuffer(bookingSettingsSchema.parse(req.body).bufferMinutes, staffId(res)));
+};
+
+export const addClosedDate: RequestHandler = async (req, res) => {
+  const closed = await scheduleService.addClosedDate(closedDateSchema.parse(req.body), staffId(res));
+  res.status(201);
+  ok(res, closed);
+};
+
+export const removeClosedDate: RequestHandler = async (req, res) => {
+  await scheduleService.removeClosedDate(dayParam.parse(req.params.day), staffId(res));
+  ok(res, null);
+};
 
 export const dashboardSummary: RequestHandler = async (_req, res) => {
   if (!isDatabaseConfigured) {
@@ -141,7 +258,7 @@ export const dashboardSummary: RequestHandler = async (_req, res) => {
       messagesToday: number;
     }>(`SELECT
       (SELECT count(*)::int FROM conversations WHERE status <> 'closed') AS "openConversations",
-      (SELECT count(*)::int FROM conversations WHERE status = 'handover_requested') AS "awaitingHandover",
+      (SELECT count(*)::int FROM conversations cv WHERE ${waitingForStaff('cv')}) AS "awaitingHandover",
       (SELECT count(*)::int FROM leads WHERE status = 'new') AS "newLeads",
       (SELECT count(*)::int FROM appointments
         WHERE status IN ('pending', 'confirmed') AND starts_at >= now()) AS "upcomingAppointments",
@@ -323,10 +440,16 @@ export const whatsappWebhook: RequestHandler = async (req, res) => {
     rejectedWebhook('invalid JSON');
     throw new AppError(400, 'BAD_REQUEST', 'The webhook body is not valid JSON.');
   }
-  const result = await processWebhook(payload as Parameters<typeof processWebhook>[0]);
+  const { received, ...result } = await processWebhook(payload as Parameters<typeof processWebhook>[0]);
   // One line per delivery, counts only: never the payload, which holds customer messages and phone numbers.
   const summary = `WhatsApp webhook: processed=${result.processed} duplicate=${result.duplicate} ignored=${result.ignored} failed=${result.failed}`;
   if (result.failed) console.warn(`${summary} (see webhook_events.error_message)`);
   else console.info(summary);
+  // Replies take seconds; Meta retries a slow webhook. So answer first, then reply once the response is sent.
+  if (received.length && env.AI_AUTO_REPLY_ENABLED) {
+    res.once('finish', () => {
+      replyToMessages(received).catch(() => console.error('AI auto-reply: background task failed'));
+    });
+  }
   ok(res, result);
 };
