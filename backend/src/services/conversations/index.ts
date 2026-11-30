@@ -1,11 +1,22 @@
 import type { PoolClient } from 'pg';
+import { env } from '../../config/env.ts';
 import { inTransaction, query, requirePool, transaction, withSendSlot } from '../../database/pool.ts';
 import { AppError } from '../../types/errors.ts';
 import { deliveryUnknown, isDeliveryUnknown, whatsAppService } from '../whatsapp/index.ts';
 import { applyLateStatuses } from '../whatsapp/webhook.ts';
-import type { CONVERSATION_STATUSES, ListQuery, Page } from '../../types/api.ts';
+import type { CONVERSATION_FILTERS, CONVERSATION_STATUSES, ListQuery, Page } from '../../types/api.ts';
 
 export type ConversationStatus = (typeof CONVERSATION_STATUSES)[number];
+export type ConversationFilter = (typeof CONVERSATION_FILTERS)[number];
+
+/**
+ * SQL for "waiting for staff" on conversations aliased `cv`: a requested handover, and, while AI auto-reply is off
+ * (nothing answers them, and the dashboard says so), unassigned open conversations too. Read at call time. The setting
+ * is a boolean, inlined as a SQL literal; no request value reaches this string.
+ */
+export const waitingForStaff = (cv: string) =>
+  `(${cv}.status = 'handover_requested' OR (${!env.AI_AUTO_REPLY_ENABLED} AND ${cv}.status = 'open' AND ${cv}.assigned_staff_id IS NULL))`;
+const statusFilter = (cv: string) => `($1::text IS NULL OR ${cv}.status = $1 OR ($1 = 'waiting' AND ${waitingForStaff(cv)}))`;
 
 export interface Conversation {
   id: string;
@@ -55,7 +66,7 @@ const EVENT_LIMIT = 100;
 export const STUCK_SEND = '2 minutes';
 
 export interface ConversationService {
-  list(q: ListQuery<ConversationStatus>): Promise<Page<Conversation>>;
+  list(q: ListQuery<ConversationFilter>): Promise<Page<Conversation>>;
   get(id: string): Promise<ConversationDetail>;
 }
 
@@ -73,12 +84,12 @@ export const conversationService: ConversationService = {
          LEFT JOIN LATERAL (
            SELECT content FROM messages m WHERE m.conversation_id = cv.id ORDER BY m.created_at DESC LIMIT 1
          ) last ON true
-         WHERE ($1::text IS NULL OR cv.status = $1)
+         WHERE ${statusFilter('cv')}
          ORDER BY cv.last_message_at DESC NULLS LAST, cv.created_at DESC LIMIT $2 OFFSET $3`,
         [status ?? null, limit, (page - 1) * limit],
       ),
       query<{ total: number }>(
-        'SELECT count(*)::int AS total FROM conversations WHERE ($1::text IS NULL OR status = $1)',
+        `SELECT count(*)::int AS total FROM conversations cv WHERE ${statusFilter('cv')}`,
         [status ?? null],
       ),
     ]);

@@ -8,6 +8,7 @@ import { Appointments, Conversations, Leads } from './pages/ListPages';
 import { BusinessInformation } from './pages/BusinessInformation';
 import { ConversationDetail } from './pages/ConversationDetail';
 import { NotFound } from './pages/NotFound';
+import { OpeningHours } from './pages/OpeningHours';
 import { Overview } from './pages/Overview';
 import { Services } from './pages/Services';
 import { Settings } from './pages/Settings';
@@ -33,6 +34,7 @@ createRoot(document.getElementById('root')!).render(
             <Route path="appointments" element={<Appointments />} />
             <Route path="business-information" element={<BusinessInformation />} />
             <Route path="services" element={<Services />} />
+            <Route path="opening-hours" element={<OpeningHours />} />
             <Route path="usage-costs" element={<UsageCosts />} />
             <Route path="settings" element={<Settings />} />
             <Route path="*" element={<NotFound />} />

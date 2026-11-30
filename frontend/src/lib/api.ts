@@ -135,6 +135,8 @@ export interface ApiIndex {
     // Optional: an older backend (mid-deploy) sends no `ai` entry, or one without `model`.
     ai?: IntegrationStatus & { provider: 'anthropic'; model?: string };
   };
+  /** Optional: an older backend sends none, and the dashboard then assumes the AI answers open conversations. */
+  aiAutoReplyEnabled?: boolean;
 }
 
 export interface DatabaseHealth {
@@ -211,11 +213,34 @@ export interface Appointment {
   id: string;
   customerName: string | null;
   customerPhone: string;
+  serviceId: string | null;
   serviceName: string | null;
   startsAt: string;
   endsAt: string;
   status: string;
+  confirmedAt: string | null;
   googleCalendarEventId: string | null;
+}
+
+export interface Slot {
+  start: string;
+  end: string;
+}
+
+export interface WeeklyHours {
+  weekday: number; // ISO: 1 = Monday ... 7 = Sunday
+  opensAt: string; // HH:MM, business-local
+  closesAt: string;
+}
+
+export interface Schedule {
+  timezone: string;
+  slotMinutes: number;
+  maxAdvanceDays: number;
+  bufferMinutes: number;
+  hoursConfigured: boolean;
+  weeklyHours: WeeklyHours[];
+  closedDates: { day: string; reason: string | null }[];
 }
 
 export interface DashboardSummary {

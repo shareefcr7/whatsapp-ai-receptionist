@@ -138,6 +138,7 @@ export async function prepareTestDatabase(
     // Rows in the test namespaces (only once the schema exists: a fresh database has nothing to purge).
     const { rows: schema } = await c.query<{ ready: boolean }>(`SELECT to_regclass('public.conversation_events') IS NOT NULL AS ready`);
     if (schema[0]!.ready) report.push(...(await purgeTestRows(c, !keepHygieneFixtures)));
+    report.push(...(await resetSchedule(c)));
   } finally {
     c.release();
   }
@@ -155,6 +156,9 @@ export async function prepareTestDatabase(
  */
 async function purgeTestRows(c: pg.PoolClient, removeHygieneFixtures: boolean): Promise<string[]> {
   const report: string[] = [];
+  // Business audit events (008) can never be deleted, so a staff account they point at cannot be either.
+  const { rows: audited } = await c.query<{ ready: boolean }>(`SELECT to_regclass('public.business_audit_events') IS NOT NULL AS ready`);
+  const noBusinessAudit = audited[0]!.ready ? ' AND NOT EXISTS (SELECT 1 FROM business_audit_events b WHERE b.staff_id = s.id)' : '';
   await c.query('BEGIN');
   try {
     await c.query(`SET LOCAL receptionist.audit_maintenance = 'on'`);
@@ -170,7 +174,7 @@ async function purgeTestRows(c: pg.PoolClient, removeHygieneFixtures: boolean): 
       const fixtureStaff = await c.query(
         `DELETE FROM staff_users s WHERE s.email IN ($1, $2)
            AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.staff_id = s.id)
-           AND NOT EXISTS (SELECT 1 FROM conversation_events e WHERE e.staff_id = s.id)`,
+           AND NOT EXISTS (SELECT 1 FROM conversation_events e WHERE e.staff_id = s.id)${noBusinessAudit}`,
         [ownerEmail, referencedTestEmail],
       );
       const removed = (fixtureCustomer.rowCount ?? 0) + (fixtureStaff.rowCount ?? 0);
@@ -184,10 +188,15 @@ async function purgeTestRows(c: pg.PoolClient, removeHygieneFixtures: boolean): 
     const staff = await c.query(
       `DELETE FROM staff_users s WHERE s.email LIKE $1
          AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.staff_id = s.id)
-         AND NOT EXISTS (SELECT 1 FROM conversation_events e WHERE e.staff_id = s.id)`,
+         AND NOT EXISTS (SELECT 1 FROM conversation_events e WHERE e.staff_id = s.id)${noBusinessAudit}`,
       [TEST_EMAIL_PATTERN],
     ); // sessions cascade
-    const { rows: kept } = await c.query<{ email: string }>(`SELECT email FROM staff_users WHERE email LIKE $1 ORDER BY email`, [TEST_EMAIL_PATTERN]);
+    // Test staff with business audit history (008, append-only with no bypass) are kept by design and not reported:
+    // schedule.test.ts reuses the same two accounts every run, so they do not accumulate.
+    const { rows: kept } = await c.query<{ email: string }>(
+      `SELECT email FROM staff_users s WHERE email LIKE $1${noBusinessAudit} ORDER BY email`,
+      [TEST_EMAIL_PATTERN],
+    );
     await c.query('COMMIT');
     for (const [label, result] of [['audit event', events], ['usage row', usage], ['test customer', customers], ['test staff account', staff]] as const) {
       if (result.rowCount) report.push(`${result.rowCount} ${label}(s)`);
@@ -197,6 +206,24 @@ async function purgeTestRows(c: pg.PoolClient, removeHygieneFixtures: boolean): 
     await c.query('ROLLBACK').catch(() => {});
     throw err;
   }
+  return report;
+}
+
+/**
+ * Back to "no opening hours, no closed dates, no buffer" (007's starting state). These are business-wide settings, not
+ * namespaced rows, so a test that sets them must reset them; this also runs in prepareTestDatabase, so hours left by an
+ * interrupted run cannot change how another file's bookings behave. Does nothing before 007 is applied.
+ */
+export async function resetSchedule(db: Pick<pg.Pool, 'query'>): Promise<string[]> {
+  const { rows } = await db.query<{ ready: boolean }>(`SELECT to_regclass('public.opening_hours') IS NOT NULL AS ready`);
+  if (!rows[0]!.ready) return [];
+  const hours = await db.query('DELETE FROM opening_hours');
+  const closed = await db.query('DELETE FROM closed_dates');
+  const buffer = await db.query('UPDATE booking_settings SET buffer_minutes = 0 WHERE buffer_minutes <> 0');
+  const report: string[] = [];
+  if (hours.rowCount) report.push(`${hours.rowCount} opening hours row(s)`);
+  if (closed.rowCount) report.push(`${closed.rowCount} closed date(s)`);
+  if (buffer.rowCount) report.push('booking buffer reset to 0');
   return report;
 }
 

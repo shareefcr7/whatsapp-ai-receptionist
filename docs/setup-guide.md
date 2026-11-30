@@ -93,6 +93,8 @@ Staff actions (replies, takeovers, hand-backs, closing, reactivating a customer)
 - A staff member with history cannot be deleted. Deactivate them instead: `UPDATE staff_users SET is_active = false WHERE email = '...'`.
 - To erase a customer for a deliberate, recorded data-protection request, a database administrator runs the procedure in `database/migrations/005_audit_integrity.sql` (one transaction that sets `receptionist.audit_maintenance = 'on'`). The app has no API for this.
 
+Changes to opening hours, the booking buffer and closed dates are recorded in `business_audit_events` (`008`): who made the change, and the values before and after. That table has no maintenance bypass at all (it holds no customer data), and a staff member with entries there cannot be deleted either: deactivate them.
+
 ## Production database migrations
 
 The app never migrates by itself: starting the server does not apply migrations, and no start or build command should. Each production migration is a separate step that a person approves and runs.
@@ -123,9 +125,36 @@ Render and Vercel deploy automatically when `main` is pushed, so migrate **befor
    - `Could not start migrations: another migration run has held the migration lock…`: another run is in progress (it waits at most 10 seconds for one). Nothing was changed. Wait and retry, or follow the query in the message to find a stuck session.
 5. **Deploy** the code (push, or resume auto-deploy).
 
+### Migration order and Stage 1 (business hours)
+
+Files run in name order, each once: `001` … `006`, then `007_business_hours.sql` and `008_business_audit_events.sql`. Both only add: `007` adds tables (`opening_hours`, `closed_dates`, `booking_settings`) and two nullable columns (`appointments.confirmed_at`, `confirmed_by`); `008` adds the `business_audit_events` table and its append-only triggers. The code already running keeps working after either. A production database that is still at `003` gets `004`, `005`, `006`, `007` and `008` in one run, after one backup.
+
+**Apply both `007` and `008` before deploying the Stage 1 code.** That code reads and writes the `007` tables, and every change to opening hours, the buffer or closed dates also writes to `business_audit_events` in the same transaction: without `008`, those saves fail and nothing is changed.
+
+After `007`, `008` and the Stage 1 deploy, booking behaves exactly as before until opening hours are saved. Then enter them on the dashboard's Opening Hours page (admin); those changes are recorded in `business_audit_events`.
+
+#### Optional: the Shahi Solutions seed
+
+`database/seeds/shahi_solutions_stage1.sql` is optional and is not a migration. It **overwrites existing configuration**, so run it only after someone has reviewed exactly what it changes and approved that for this database. In one transaction it:
+
+- **overwrites the business profile** entries `business_name`, `business_description`, `business_address` and `working_hours`: existing title and content are replaced. Each entry keeps its current published state, so an entry that is already published shows the new text to the AI straight away; a new entry is created unpublished.
+- **changes matching services**: a service with one of the five seeded names is set to 30 minutes and made active again, even if it was deactivated or had another duration. Missing ones are created.
+- **replaces Monday to Saturday opening hours** with 10:00 to 17:00 (Asia/Kolkata).
+- **deletes the Sunday opening-hours row**, so Sunday becomes closed.
+- **sets the booking buffer to 0** minutes, whatever it was.
+- does **not** delete or change appointments, closed dates, customers or conversations.
+
+The seed writes the tables directly, so its changes are **not** recorded in `business_audit_events`. Running it again applies the same values again (it does not add duplicates), which also undoes any later dashboard edits to those settings.
+
+```bash
+psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f database/seeds/shahi_solutions_stage1.sql
+```
+
+No new environment variable is needed: the business timezone (Asia/Kolkata) is fixed in code.
+
 ### Verify
 
-- In the database: `SELECT name, applied_at FROM schema_migrations ORDER BY name;` lists every file in `database/migrations` (six as of `006_anthropic_usage.sql`).
+- In the database: `SELECT name, applied_at FROM schema_migrations ORDER BY name;` lists every file in `database/migrations` (eight as of `008_business_audit_events.sql`).
 - Running the migrate command a second time prints `No pending migrations.`
 - After the deploy, signed in to the dashboard: `GET /api/health/database` reports `migrationsApplied` equal to the number of files in `database/migrations`.
 

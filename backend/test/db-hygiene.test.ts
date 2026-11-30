@@ -185,8 +185,16 @@ describe('test database hygiene (database)', { skip: !testDatabaseUrl }, () => {
 
     assert.deepEqual(await tempObjects(), []);
     assert.equal((await q(`SELECT count(*)::int AS n FROM customers WHERE phone_number LIKE '+1555000%'`))[0].n, 0);
-    // (REFERENCED_TEST_EMAIL is the one test account the cleanup deliberately keeps: see the next test.)
-    assert.equal((await q(`SELECT count(*)::int AS n FROM staff_users WHERE email LIKE '%@example.test' AND email <> $1`, [REFERENCED_TEST_EMAIL]))[0].n, 0);
+    // (REFERENCED_TEST_EMAIL is the one test account the cleanup deliberately keeps: see the next test. Accounts with
+    // business audit history (008, never deletable) are kept too: schedule.test.ts reuses its admin every run.)
+    assert.equal(
+      (await q(
+        `SELECT count(*)::int AS n FROM staff_users s WHERE email LIKE '%@example.test' AND email <> $1
+           AND NOT EXISTS (SELECT 1 FROM business_audit_events b WHERE b.staff_id = s.id)`,
+        [REFERENCED_TEST_EMAIL],
+      ))[0].n,
+      0,
+    );
     assert.equal((await q(`SELECT count(*)::int AS n FROM customers WHERE phone_number = $1`, [KEEP_PHONE]))[0].n, 1, 'non-test customer kept');
     assert.equal((await q(`SELECT count(*)::int AS n FROM staff_users WHERE email = $1`, [KEEP_EMAIL]))[0].n, 1, 'non-test staff kept');
     // The stale session is gone, and with it the conversation lock it held.

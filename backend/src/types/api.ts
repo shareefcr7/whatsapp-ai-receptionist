@@ -13,6 +13,8 @@ export interface Page<T> {
 
 // These lists mirror the CHECK constraints in database/migrations.
 export const CONVERSATION_STATUSES = ['open', 'handover_requested', 'human_active', 'closed'] as const;
+/** List filters: every status, plus 'waiting' (conversations waiting for staff; see waitingForStaff). Not a stored status. */
+export const CONVERSATION_FILTERS = [...CONVERSATION_STATUSES, 'waiting'] as const;
 export const LEAD_STATUSES = ['new', 'contacted', 'qualified', 'converted', 'lost'] as const;
 export const APPOINTMENT_STATUSES = ['pending', 'confirmed', 'cancelled', 'completed', 'no_show'] as const;
 
@@ -87,19 +89,51 @@ export type ServiceInput = z.infer<typeof serviceSchema>;
 // A full ISO date-time with offset (the dashboard sends UTC), so the server never guesses a timezone.
 const instant = z.iso.datetime({ offset: true, error: 'Enter a date and time.' }).transform((v) => new Date(v));
 
-/** Staff booking. Strict: status, staff and calendar fields are set by the server. */
+/** Staff booking. Strict: staff and calendar fields are set by the server; status only pending or confirmed. */
 export const bookingSchema = z.strictObject({
   serviceId: z.uuid('Choose a service.'),
   startsAt: instant,
   customerPhone: z.string().trim().regex(/^\+[1-9][0-9]{6,14}$/, 'Use international format, such as +971501234567.'),
   customerName: z.string().trim().max(200).nullable().default(null).transform((v) => v || null),
   notes: z.string().trim().max(2000).nullable().default(null).transform((v) => v || null),
+  // Pending holds the slot until staff confirm it (no calendar event yet). Confirmed by default, as before Stage 1.
+  status: z.enum(['pending', 'confirmed']).default('confirmed'),
 });
 export type BookingInput = z.infer<typeof bookingSchema>;
 
 export const rescheduleSchema = z.strictObject({ startsAt: instant });
 
-export const availabilitySchema = z.object({ serviceId: z.uuid('Choose a service.'), from: instant, to: instant });
+/** A business-local date (Asia/Kolkata), so the browser never converts timezones. */
+export const dayParam = z.iso.date('Enter a date as YYYY-MM-DD.');
+
+// One business-local day, or (as before Stage 1) a window of instants.
+export const availabilitySchema = z.union([
+  z.object({ serviceId: z.uuid('Choose a service.'), day: dayParam }),
+  z.object({ serviceId: z.uuid('Choose a service.'), from: instant, to: instant }),
+]);
+
+const clock = z.string().regex(/^([01][0-9]|2[0-3]):[0-5][0-9]$/, 'Use 24-hour HH:MM, such as 10:00.');
+export const openingHoursSchema = z.strictObject({
+  hours: z
+    .array(
+      z
+        .strictObject({ weekday: z.number().int().min(1).max(7), opensAt: clock, closesAt: clock })
+        .refine((h) => h.closesAt > h.opensAt, { message: 'Closing time must be after opening time.', path: ['closesAt'] }),
+    )
+    .max(7)
+    .refine((hours) => new Set(hours.map((h) => h.weekday)).size === hours.length, 'Each weekday may appear only once.'),
+});
+export type OpeningHoursInput = z.infer<typeof openingHoursSchema>;
+
+export const bookingSettingsSchema = z.strictObject({
+  bufferMinutes: z.number('Enter the buffer in minutes.').int().min(0).max(240).multipleOf(5, 'Use a multiple of 5 minutes.'),
+});
+
+export const closedDateSchema = z.strictObject({
+  day: dayParam,
+  reason: z.string().trim().max(200).nullable().default(null).transform((v) => v || null),
+});
+export type ClosedDateInput = z.infer<typeof closedDateSchema>;
 
 // Words that make a password guessable however long it is, alone or repeated.
 const COMMON_PASSWORD_WORDS = ['password', 'passwd', 'admin', 'administrator', 'qwerty', 'qwertyuiop', 'letmein', 'welcome', 'abc', 'abcdef', 'receptionist', 'whatsapp', 'changeme', 'secret'];

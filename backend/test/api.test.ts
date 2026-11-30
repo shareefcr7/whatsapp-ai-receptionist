@@ -63,7 +63,13 @@ after(async () => {
   // Test accounts only (every one this file creates is @example.test), never every staff user.
   // Only once the server confirmed a _test database: after() still runs when before() failed that check.
   try {
-    if (testDatabaseUrl && isDatabaseVerified()) await pool!.query(`DELETE FROM staff_users WHERE email LIKE $1`, [TEST_EMAIL_PATTERN]);
+    // Except accounts with business audit history (008): those can never be deleted (schedule.test.ts's admin).
+    if (testDatabaseUrl && isDatabaseVerified()) {
+      await pool!.query(
+        `DELETE FROM staff_users s WHERE email LIKE $1 AND NOT EXISTS (SELECT 1 FROM business_audit_events b WHERE b.staff_id = s.id)`,
+        [TEST_EMAIL_PATTERN],
+      );
+    }
   } finally {
     await closePool(); // also when the clean-up fails, so the run cannot hang on open connections
   }
@@ -352,7 +358,7 @@ describe('with PostgreSQL', { skip: !testDatabaseUrl }, () => {
     const { status, body } = await get('/health/database');
     assert.equal(status, 200);
     assert.equal(body.data.status, 'connected');
-    assert.equal(body.data.migrationsApplied, 6);
+    assert.equal(body.data.migrationsApplied, 8);
   });
 
   it('a fresh database returns identified empty states', async () => {
@@ -453,7 +459,7 @@ describe('with PostgreSQL', { skip: !testDatabaseUrl }, () => {
       const summary = (await get('/dashboard/summary')).body.data;
       assert.deepEqual(summary.kpis, {
         openConversations: 1,
-        awaitingHandover: 0,
+        awaitingHandover: 1, // AI auto-reply is off in this file, so the open, unassigned conversation waits for staff (I1)
         newLeads: 2,
         upcomingAppointments: 1,
         messagesToday: 2,

@@ -1,6 +1,7 @@
 import {
   Building2,
   CalendarDays,
+  Clock,
   Coins,
   LayoutDashboard,
   LogOut,
@@ -25,6 +26,7 @@ const NAV = [
   { to: '/appointments', label: 'Appointments', icon: CalendarDays },
   { to: '/business-information', label: 'Business Information', icon: Building2 },
   { to: '/services', label: 'Services', icon: Tags },
+  { to: '/opening-hours', label: 'Opening Hours', icon: Clock },
   { to: '/usage-costs', label: 'Usage & Costs', icon: Coins },
   { to: '/settings', label: 'Settings', icon: Settings },
 ];

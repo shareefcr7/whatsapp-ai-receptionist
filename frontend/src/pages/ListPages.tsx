@@ -1,4 +1,4 @@
-import { CalendarX, ChevronLeft, ChevronRight, Clock, Plus } from 'lucide-react';
+import { CalendarCheck, CalendarX, ChevronLeft, ChevronRight, Clock, Plus } from 'lucide-react';
 import { useState } from 'react';
 import type { FormEvent, ReactNode } from 'react';
 import { Link, useSearchParams } from 'react-router';
@@ -22,10 +22,10 @@ import {
 } from '../components/ui';
 import type { Column } from '../components/ui';
 import { apiRequest, useApi } from '../lib/api';
-import type { Appointment, Conversation, Lead, Service } from '../lib/api';
-import { formatDateTime, formatStatus } from '../lib/format';
+import type { Appointment, Conversation, Lead, Service, Slot } from '../lib/api';
+import { BUSINESS_TIME_ZONE_LABEL, businessDate, formatDateTime, formatStatus, formatTime } from '../lib/format';
 import { useSubmit } from '../lib/useSubmit';
-import { HandledByBadge, OptedOutBadge } from './ConversationDetail';
+import { HandledByBadge, OptedOutBadge, useAiAutoReplyEnabled } from './ConversationDetail';
 
 const PAGE_SIZE = 20;
 
@@ -114,13 +114,14 @@ function ListPage<T extends { id: string }>(props: {
 }
 
 export function Conversations() {
+  const aiAutoReplyEnabled = useAiAutoReplyEnabled();
   return (
     <ListPage<Conversation>
       title="Conversations"
       description="Customer threads handled by the AI and your staff."
       endpoint="/conversations"
       noun="conversation"
-      statuses={['open', 'handover_requested', 'human_active', 'closed']}
+      statuses={['waiting', 'open', 'handover_requested', 'human_active', 'closed']}
       emptyDetail="Threads appear here once WhatsApp messaging is connected."
       columns={[
         {
@@ -142,7 +143,7 @@ export function Conversations() {
             </div>
           ),
         },
-        { header: 'Handled by', cell: (c) => <HandledByBadge status={c.status} staffName={c.assignedStaffName} /> },
+        { header: 'Handled by', cell: (c) => <HandledByBadge status={c.status} staffName={c.assignedStaffName} aiAutoReplyEnabled={aiAutoReplyEnabled} /> },
         { header: 'Last activity', cell: (c) => <span className="whitespace-nowrap text-stone-600">{formatDateTime(c.lastMessageAt)}</span> },
       ]}
     />
@@ -169,13 +170,69 @@ export function Leads() {
   );
 }
 
-/** A datetime-local value is in the browser's timezone; the API gets an unambiguous UTC instant. */
-const toInstant = (local: string) => (local ? new Date(local).toISOString() : '');
+const MAX_ADVANCE_DAYS = 14;
+
+/**
+ * A business-local date, then the free slots the server offers for it. The browser does no timezone maths: the date is
+ * sent as YYYY-MM-DD and the chosen slot's start goes back exactly as the server sent it.
+ */
+function SlotPicker({ serviceId, value, onChange, errors }: { serviceId: string; value: string; onChange: (start: string) => void; errors?: string[] | undefined }) {
+  const [day, setDay] = useState(businessDate());
+  const slots = useApi<Slot[]>(`/appointments/availability?${new URLSearchParams({ serviceId, day })}`);
+  const pill = 'rounded-lg border px-2.5 py-1 text-sm tabular-nums';
+  return (
+    <div className="grid gap-3 sm:col-span-2 sm:grid-cols-[12rem_1fr] lg:col-span-3">
+      <Field label={`Date (${BUSINESS_TIME_ZONE_LABEL})`}>
+        <input
+          className={inputClass}
+          type="date"
+          min={businessDate()}
+          max={businessDate(MAX_ADVANCE_DAYS)}
+          value={day}
+          onChange={(e) => {
+            setDay(e.target.value);
+            onChange('');
+          }}
+        />
+      </Field>
+      <div className="text-sm font-medium">
+        <span className="mb-1 block">Free times ({BUSINESS_TIME_ZONE_LABEL})</span>
+        {slots.loading ? (
+          <p className="py-1.5 text-xs font-normal text-stone-500">Loading free times…</p>
+        ) : slots.error ? (
+          <FormError error={slots.error} />
+        ) : !slots.result?.data.length ? (
+          <p className="py-1.5 text-xs font-normal text-stone-600">No free times on this day: it may be closed, fully booked or more than {MAX_ADVANCE_DAYS} days ahead.</p>
+        ) : (
+          <div className="flex flex-wrap gap-1.5 font-normal">
+            {slots.result.data.map((s) => (
+              <button
+                type="button"
+                key={s.start}
+                aria-pressed={value === s.start}
+                onClick={() => onChange(s.start)}
+                className={value === s.start ? `${pill} border-brand-600 bg-brand-600 text-white` : `${pill} border-stone-300 bg-white hover:bg-stone-50`}
+              >
+                {formatTime(s.start)}–{formatTime(s.end)}
+              </button>
+            ))}
+          </div>
+        )}
+        {errors?.map((message) => (
+          <span key={message} role="alert" className="mt-1 block text-xs font-normal text-red-700">
+            {message}
+          </span>
+        ))}
+      </div>
+    </div>
+  );
+}
 
 function BookingForm({ onDone, onCancel }: { onDone: (message: string) => void; onCancel: () => void }) {
   const services = useApi<Service[]>('/services?limit=100&status=active');
   const [serviceId, setServiceId] = useState('');
   const [startsAt, setStartsAt] = useState('');
+  const [status, setStatus] = useState<'pending' | 'confirmed'>('pending');
   const [customerPhone, setCustomerPhone] = useState('');
   const [customerName, setCustomerName] = useState('');
   const [notes, setNotes] = useState('');
@@ -184,20 +241,31 @@ function BookingForm({ onDone, onCancel }: { onDone: (message: string) => void; 
   async function submit(event: FormEvent) {
     event.preventDefault();
     const ok = await run(async () => {
-      await apiRequest('/appointments', { method: 'POST', body: { serviceId, startsAt: toInstant(startsAt), customerPhone, customerName, notes } });
+      await apiRequest('/appointments', { method: 'POST', body: { serviceId, startsAt, status, customerPhone, customerName, notes } });
     });
-    if (ok) onDone(`Booked ${customerName.trim() || customerPhone.trim()} for ${formatDateTime(toInstant(startsAt))}.`);
+    const who = customerName.trim() || customerPhone.trim();
+    if (ok) onDone(status === 'pending' ? `Saved a pending request for ${who} at ${formatDateTime(startsAt)}. Confirm it when agreed.` : `Booked ${who} for ${formatDateTime(startsAt)}.`);
   }
 
   return (
     <form onSubmit={submit} noValidate className="border-b border-stone-100 bg-stone-50 px-5 py-4">
       <fieldset disabled={busy} className="space-y-3">
         <h3 className="text-sm font-semibold">New appointment</h3>
-        <p className="text-xs text-stone-600">Saved as confirmed. If Google Calendar is connected, the time must be free there too and an event is added. No WhatsApp message is sent.</p>
+        <p className="text-xs text-stone-600">
+          A pending request holds the time but is not added to Google Calendar until a staff member confirms it. A confirmed booking is added straight away
+          when Google Calendar is connected. No WhatsApp message is sent.
+        </p>
         <FormError error={error} />
         <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
           <Field label="Service" errors={error?.details?.serviceId}>
-            <select className={inputClass} value={serviceId} onChange={(e) => setServiceId(e.target.value)}>
+            <select
+              className={inputClass}
+              value={serviceId}
+              onChange={(e) => {
+                setServiceId(e.target.value);
+                setStartsAt('');
+              }}
+            >
               <option value="">Choose…</option>
               {services.result?.data.map((s) => (
                 <option key={s.id} value={s.id}>
@@ -206,11 +274,20 @@ function BookingForm({ onDone, onCancel }: { onDone: (message: string) => void; 
               ))}
             </select>
           </Field>
-          <Field label="Starts" errors={error?.details?.startsAt}>
-            <input className={inputClass} type="datetime-local" value={startsAt} onChange={(e) => setStartsAt(e.target.value)} />
+          <Field label="Status" errors={error?.details?.status}>
+            <select className={inputClass} value={status} onChange={(e) => setStatus(e.target.value as 'pending' | 'confirmed')}>
+              <option value="pending">Pending: customer request, needs confirmation</option>
+              <option value="confirmed">Confirmed now</option>
+            </select>
           </Field>
+          <div className="hidden lg:block" />
+          {serviceId ? (
+            <SlotPicker key={serviceId} serviceId={serviceId} value={startsAt} onChange={setStartsAt} errors={error?.details?.startsAt} />
+          ) : (
+            <p className="text-xs text-stone-600 sm:col-span-2 lg:col-span-3">Choose a service to see free times.</p>
+          )}
           <Field label="Customer WhatsApp number" errors={error?.details?.customerPhone}>
-            <input className={inputClass} type="tel" placeholder="+971501234567" value={customerPhone} onChange={(e) => setCustomerPhone(e.target.value)} />
+            <input className={inputClass} type="tel" placeholder="+919876543210" value={customerPhone} onChange={(e) => setCustomerPhone(e.target.value)} />
           </Field>
           <Field label="Customer name (optional)" errors={error?.details?.customerName}>
             <input className={inputClass} value={customerName} onChange={(e) => setCustomerName(e.target.value)} />
@@ -220,8 +297,8 @@ function BookingForm({ onDone, onCancel }: { onDone: (message: string) => void; 
           </Field>
         </div>
         <div className="flex gap-2">
-          <button type="submit" className={primaryButtonClass}>
-            {busy ? 'Booking…' : 'Book appointment'}
+          <button type="submit" className={primaryButtonClass} disabled={!startsAt}>
+            {busy ? 'Saving…' : status === 'pending' ? 'Save pending request' : 'Book and confirm'}
           </button>
           <button type="button" onClick={onCancel} className={secondaryButtonClass}>
             Cancel
@@ -239,9 +316,9 @@ function RescheduleForm({ appointment, onDone, onCancel }: { appointment: Appoin
   async function submit(event: FormEvent) {
     event.preventDefault();
     const ok = await run(async () => {
-      await apiRequest(`/appointments/${appointment.id}/reschedule`, { method: 'POST', body: { startsAt: toInstant(startsAt) } });
+      await apiRequest(`/appointments/${appointment.id}/reschedule`, { method: 'POST', body: { startsAt } });
     });
-    if (ok) onDone(`Moved to ${formatDateTime(toInstant(startsAt))}.`);
+    if (ok) onDone(`Moved to ${formatDateTime(startsAt)}.`);
   }
 
   return (
@@ -251,13 +328,15 @@ function RescheduleForm({ appointment, onDone, onCancel }: { appointment: Appoin
           Reschedule {appointment.customerName ?? appointment.customerPhone}, now {formatDateTime(appointment.startsAt)}
         </h3>
         <FormError error={error} />
-        <div className="max-w-xs">
-          <Field label="New start" errors={error?.details?.startsAt}>
-            <input className={inputClass} type="datetime-local" value={startsAt} onChange={(e) => setStartsAt(e.target.value)} />
-          </Field>
-        </div>
+        {appointment.serviceId ? (
+          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+            <SlotPicker serviceId={appointment.serviceId} value={startsAt} onChange={setStartsAt} errors={error?.details?.startsAt} />
+          </div>
+        ) : (
+          <p className="text-sm text-stone-600">This appointment's service has been deleted, so no free times can be found. Cancel it and book again.</p>
+        )}
         <div className="flex gap-2">
-          <button type="submit" className={primaryButtonClass}>
+          <button type="submit" className={primaryButtonClass} disabled={!startsAt}>
             {busy ? 'Saving…' : 'Reschedule'}
           </button>
           <button type="button" onClick={onCancel} className={secondaryButtonClass}>
@@ -275,6 +354,7 @@ export function Appointments() {
   const [editing, setEditing] = useState<Appointment | 'new' | null>(null);
   const [notice, setNotice] = useState('');
   const cancel = useSubmit();
+  const confirm = useSubmit();
 
   const finish = (refetch: () => void) => (message: string) => {
     setEditing(null);
@@ -291,10 +371,19 @@ export function Appointments() {
     if (ok) finish(refetch)('Appointment cancelled.');
   }
 
+  async function confirmAppointment(a: Appointment, refetch: () => void) {
+    if (!window.confirm(`Confirm the appointment for ${a.customerName ?? a.customerPhone} on ${formatDateTime(a.startsAt)}? It is added to Google Calendar if connected. The customer is not messaged.`)) return;
+    setNotice('');
+    const ok = await confirm.run(async () => {
+      await apiRequest(`/appointments/${a.id}/confirm`, { method: 'POST' });
+    });
+    if (ok) finish(refetch)('Appointment confirmed.');
+  }
+
   return (
     <ListPage<Appointment>
       title="Appointments"
-      description="Bookings made by staff. The AI passes booking requests to staff; it does not book."
+      description={`Bookings made by staff, in ${BUSINESS_TIME_ZONE_LABEL}. Customer requests stay pending until a staff member confirms them; the AI never books or confirms.`}
       endpoint="/appointments"
       noun="appointment"
       statuses={['pending', 'confirmed', 'cancelled', 'completed', 'no_show']}
@@ -317,9 +406,9 @@ export function Appointments() {
               <SuccessNotice>{notice}</SuccessNotice>
             </div>
           )}
-          {cancel.error && (
+          {(cancel.error || confirm.error) && (
             <div className="px-5 pt-4">
-              <FormError error={cancel.error} />
+              <FormError error={cancel.error ?? confirm.error} />
             </div>
           )}
           {editing === 'new' && <BookingForm onDone={finish(refetch)} onCancel={() => setEditing(null)} />}
@@ -338,6 +427,17 @@ export function Appointments() {
           cell: (a) =>
             isLive(a) && (
               <span className="flex gap-1">
+                {a.status === 'pending' && (
+                  <button
+                    aria-label={`Confirm appointment for ${a.customerName ?? a.customerPhone}`}
+                    title="Confirm"
+                    className={iconButtonClass}
+                    disabled={confirm.busy}
+                    onClick={() => confirmAppointment(a, refetch)}
+                  >
+                    <CalendarCheck className="size-4" aria-hidden />
+                  </button>
+                )}
                 <button
                   aria-label={`Reschedule ${a.customerName ?? a.customerPhone}`}
                   className={iconButtonClass}

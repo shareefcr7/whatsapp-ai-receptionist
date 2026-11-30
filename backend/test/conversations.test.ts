@@ -474,6 +474,36 @@ describe('staff handling (database)', { skip: !testDatabaseUrl }, () => {
     assert.deepEqual(await replyToMessages(await receive(text('15550003009', 'next'))), ['staff_managed']);
     assert.equal(metaCalls.length, 1);
   });
+
+  it('I1: with AI auto-reply off, unassigned open conversations count and filter as "waiting for staff"', async () => {
+    const [open] = await receive(text('15550003090', 'anyone there?'));
+    const [handover] = await receive(text('15550003091', 'help'));
+    const [assigned] = await receive(text('15550003092', 'hi'));
+    await q(`UPDATE conversations SET status = 'handover_requested' WHERE id = $1`, [handover!.conversationId]);
+    await q(`UPDATE conversations SET assigned_staff_id = $2 WHERE id = $1`, [assigned!.conversationId, await staffIdOf(AGENT.email)]);
+    const snapshot = async () => ({
+      waiting: (await call('GET', '/conversations?status=waiting&limit=100')).body.data.map((r: { id: string }) => r.id) as string[],
+      kpi: (await call('GET', '/dashboard/summary')).body.data.kpis.awaitingHandover as number,
+    });
+    const [{ n: openUnassigned }] = await q(`SELECT count(*)::int AS n FROM conversations WHERE status = 'open' AND assigned_staff_id IS NULL`);
+
+    env.AI_AUTO_REPLY_ENABLED = true; // the AI answers open conversations: only a requested handover waits
+    const on = await snapshot();
+    assert.ok(on.waiting.includes(handover!.conversationId));
+    assert.ok(!on.waiting.includes(open!.conversationId) && !on.waiting.includes(assigned!.conversationId));
+
+    env.AI_AUTO_REPLY_ENABLED = false; // nothing answers open conversations: staff must
+    const off = await snapshot();
+    assert.ok(off.waiting.includes(handover!.conversationId) && off.waiting.includes(open!.conversationId));
+    assert.ok(!off.waiting.includes(assigned!.conversationId)); // a staff member already has it
+    assert.equal(off.kpi - on.kpi, openUnassigned);
+
+    // The stored statuses are unchanged and filter exactly as before; unknown filters are still refused.
+    const openIds = (await call('GET', '/conversations?status=open&limit=100')).body.data.map((r: { id: string }) => r.id);
+    assert.ok(openIds.includes(open!.conversationId) && !openIds.includes(handover!.conversationId));
+    assert.equal((await q(`SELECT status FROM conversations WHERE id = $1`, [open!.conversationId]))[0].status, 'open');
+    assert.equal((await call('GET', '/conversations?status=nope')).status, 400);
+  });
 });
 
 describe('delivery outcomes and audit trail (database)', { skip: !testDatabaseUrl }, () => {

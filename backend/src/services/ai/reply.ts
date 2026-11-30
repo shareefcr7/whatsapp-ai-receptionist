@@ -264,22 +264,29 @@ export async function replyToMessages(received: ReceivedMessage[]): Promise<Repl
 // --- Recovery: replies queued in memory are lost on a restart or deploy, and Meta's redelivery is a duplicate,
 // so nothing would ever answer them. This finds them and hands them to staff.
 
-/** Long enough for an in-flight reply on another server (AI call up to 30s with retries + WhatsApp retries) to finish first. */
+/**
+ * Long enough for an in-flight reply on another server to finish first. Worst case is about 2.5 minutes: the AI call
+ * (30s per attempt, up to 3 attempts plus backoff), the 3s conversation lock wait, and the WhatsApp send (~46s).
+ */
 export const RECOVERY_GRACE_MINUTES = 5;
 const RECOVERY_INTERVAL_MS = 5 * 60_000;
 export const RECOVERY_REASON = 'No AI reply was recorded (recovered after a restart or error)';
+/** For a message saved before this server started: auto-reply was off then, or a restart lost the reply. */
+export const BEFORE_START_REASON = 'Received while AI auto-reply was off or before a server restart; not answered by AI';
+// Switching AI_AUTO_REPLY_ENABLED needs a restart, so this also marks when auto-reply was last turned on.
+const STARTED_AT = new Date();
 export const INTERRUPTED_REASON = 'AI reply was interrupted (delivery unknown)';
 const INTERRUPTED_MESSAGE = 'Sending was interrupted. WhatsApp may or may not have delivered this message.';
 
 /**
- * Step 1 marks sends left 'queued' past the grace period as unknown and hands interrupted AI replies to staff.
- * Step 2 hands over open, AI-handled conversations whose latest message (text or media, not a reaction) is from the customer, between
+ * Step 1 (always, also with auto-reply off) marks sends left 'queued' past the grace period as unknown and hands
+ * interrupted AI replies to staff. Step 2 (auto-reply on only) hands over open, AI-handled conversations whose latest message (text or media, not a reaction) is from the customer, between
  * RECOVERY_GRACE_MINUTES and 24 hours old (older ones cannot be answered on WhatsApp anyway). Skips closed,
  * staff-managed and opted-out conversations, and ones this process is still answering. Idempotent: a conversation
  * moves from 'open' only once, and only then gets a handover_logs row. Returns how many were handed over.
+ * Nothing here calls the AI or sends anything. A message saved before `startedAt` gets BEFORE_START_REASON.
  */
-export async function recoverUnanswered(): Promise<number> {
-  if (!env.AI_AUTO_REPLY_ENABLED) return 0; // with the AI off, it never took these conversations on
+export async function recoverUnanswered(startedAt: Date | null = null): Promise<number> {
   const inFlight = [...queues.keys()];
   // 1. Sends interrupted mid-way (crash or deploy during the WhatsApp call) are left 'queued' for good. Mark them
   //    unknown (never resent: they may have arrived) and hand an AI one to staff. Row locks make concurrent sweeps safe:
@@ -301,10 +308,12 @@ export async function recoverUnanswered(): Promise<number> {
      INSERT INTO handover_logs (conversation_id, reason) SELECT id, $4 FROM moved RETURNING conversation_id`,
     [inFlight, RECOVERY_GRACE_MINUTES, INTERRUPTED_MESSAGE, INTERRUPTED_REASON],
   );
+  // With the AI off, it never took these conversations on: staff see them as waiting (the dashboard says so).
+  if (!env.AI_AUTO_REPLY_ENABLED) return interrupted.length;
   // 2. Customer messages nobody answered (the in-memory queue was lost).
   const rows = await query<{ conversation_id: string }>(
     `WITH unanswered AS (
-       SELECT cv.id
+       SELECT cv.id, last.created_at AS last_at
        FROM conversations cv
        JOIN customers c ON c.id = cv.customer_id
        CROSS JOIN LATERAL (
@@ -330,24 +339,26 @@ export async function recoverUnanswered(): Promise<number> {
        WHERE id IN (SELECT id FROM unanswered) AND status = 'open' AND assigned_staff_id IS NULL
        RETURNING id
      )
-     INSERT INTO handover_logs (conversation_id, reason) SELECT id, $3 FROM moved RETURNING conversation_id`,
-    [inFlight, RECOVERY_GRACE_MINUTES, RECOVERY_REASON],
+     INSERT INTO handover_logs (conversation_id, reason)
+     SELECT m.id, CASE WHEN u.last_at < $4::timestamptz THEN $5 ELSE $3 END FROM moved m JOIN unanswered u ON u.id = m.id
+     RETURNING conversation_id`,
+    [inFlight, RECOVERY_GRACE_MINUTES, RECOVERY_REASON, startedAt, BEFORE_START_REASON],
   );
   return interrupted.length + rows.length;
 }
 
 async function runRecovery() {
   try {
-    const n = await recoverUnanswered();
+    const n = await recoverUnanswered(STARTED_AT);
     if (n) console.warn(`AI recovery: handed ${n} unanswered conversation(s) to staff`); // a count only
   } catch (err) {
     console.error(`AI recovery: error ${errorCode(err)}`);
   }
 }
 
-/** Runs recovery at startup and every 5 minutes. Does nothing unless auto-reply is on and a database is set. */
+/** Runs recovery at startup and every 5 minutes when a database is set (step 2 only while auto-reply is on). */
 export function startRecovery(): void {
-  if (!env.AI_AUTO_REPLY_ENABLED || !isDatabaseConfigured) return;
+  if (!isDatabaseConfigured) return;
   void runRecovery();
   setInterval(() => void runRecovery(), RECOVERY_INTERVAL_MS).unref();
 }

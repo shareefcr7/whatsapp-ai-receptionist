@@ -20,11 +20,12 @@ Object.assign(process.env, {
 });
 
 const { app } = await import('../src/app.ts');
-const { closePool, pool } = await import('../src/database/pool.ts');
+const { closePool, inTransaction, pool } = await import('../src/database/pool.ts');
 const { migrate } = await import('../src/database/migrate.ts');
 const { prepareTestDatabase } = await import('./helpers/db-hygiene.ts');
 const { hashPassword } = await import('../src/services/auth/index.ts');
 const { encrypt, SCOPES } = await import('../src/services/calendar/oauth.ts');
+const { lockBookings } = await import('../src/services/schedule/index.ts');
 
 interface Call {
   url: URL;
@@ -202,5 +203,44 @@ describe('staff booking', { skip: !testDatabaseUrl }, () => {
     assert.equal((await book(at(0))).body.error.code, 'CALENDAR_ERROR');
     const { rows } = await pool!.query(`SELECT 1 FROM appointments a JOIN customers c ON c.id = a.customer_id WHERE c.phone_number = $1`, [PHONE]);
     assert.equal(rows.length, 0);
+  });
+
+  it('C1: while another booking holds the lock, a booking or schedule change answers "busy" after 3s instead of waiting', async () => {
+    const holder = await pool!.connect();
+    try {
+      await holder.query('BEGIN');
+      await holder.query('SELECT pg_advisory_xact_lock(3, 0)'); // e.g. a booking stuck on a slow Google call
+      const started = Date.now();
+      const res = await book(at(0));
+      assert.equal(res.status, 409);
+      assert.equal(res.body.error.code, 'BOOKING_BUSY');
+      const waited = Date.now() - started;
+      assert.ok(waited >= 2_500 && waited < 6_000, `waited ${waited}ms`);
+      // Schedule changes take the same lock (schedule.test checks each one does).
+      await assert.rejects(inTransaction((c) => lockBookings(c)), { code: 'BOOKING_BUSY' });
+      assert.equal(pool!.waitingCount, 0, 'no request is left waiting for a connection');
+    } finally {
+      await holder.query('ROLLBACK');
+      holder.release();
+    }
+    assert.equal((await book(at(0))).status, 201); // free again
+    assert.equal(calls.length, 0);
+  });
+
+  it('C1: the Google token is read once, before the booking transaction, not once per Calendar call inside it', async (t) => {
+    await connectCalendar();
+    google = (c) => (c.url.pathname.endsWith('/freeBusy') ? json(200, { calendars: { primary: { busy: [] } } }) : json(200, { id: 'evt-token-1' }));
+    const original = pool!.query.bind(pool!) as (...args: unknown[]) => unknown;
+    let tokenReads = 0;
+    t.mock.method(pool!, 'query', (...args: unknown[]) => {
+      if (/FROM google_calendar_connection/.test(String(args[0]))) tokenReads++;
+      return original(...args);
+    });
+    const booked = await book(at(0));
+    t.mock.restoreAll();
+    assert.equal(booked.status, 201);
+    assert.equal(booked.body.data.googleCalendarEventId, 'evt-token-1');
+    assert.equal(calls.length, 2); // freeBusy, then the event
+    assert.equal(tokenReads, 1);
   });
 });

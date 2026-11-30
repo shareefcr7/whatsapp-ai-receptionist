@@ -5,7 +5,7 @@ import type { FormEvent, ReactNode } from 'react';
 import { Link, useParams } from 'react-router';
 import { Card, EmptyState, ErrorState, inputClass, primaryButtonClass, secondaryButtonClass, Skeleton, StatusBadge, SuccessNotice } from '../components/ui';
 import { ApiError, apiRequest, useApi } from '../lib/api';
-import type { ConversationDetail as Detail, ConversationEvent, ConversationMessage } from '../lib/api';
+import type { ApiIndex, ConversationDetail as Detail, ConversationEvent, ConversationMessage } from '../lib/api';
 import { useAuth } from '../lib/auth';
 import {
   actionErrorMessage,
@@ -61,8 +61,13 @@ const HANDLER_TONES: Record<Tone, { className: string; icon: LucideIcon }> = {
   closed: { className: 'bg-stone-100 text-stone-600', icon: Lock },
 };
 
-export function HandledByBadge({ status, staffName }: { status: string; staffName: string | null }) {
-  const { label, tone } = handledBy(status, staffName);
+/** Whether the AI answers open conversations; assumed until /api says otherwise (or for an older backend). */
+export function useAiAutoReplyEnabled(): boolean {
+  return useApi<ApiIndex>('').result?.data.aiAutoReplyEnabled ?? true;
+}
+
+export function HandledByBadge({ status, staffName, aiAutoReplyEnabled }: { status: string; staffName: string | null; aiAutoReplyEnabled: boolean }) {
+  const { label, tone } = handledBy(status, staffName, aiAutoReplyEnabled);
   const { className, icon: Icon } = HANDLER_TONES[tone];
   return (
     <span className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-xs font-medium whitespace-nowrap ${className}`}>
@@ -242,6 +247,7 @@ export function ConversationDetail() {
   const { id = '' } = useParams();
   const { isAdmin } = useAuth();
   const { result, error, loadedAt, loading, refetch, reload } = useApi<Detail>(`/conversations/${encodeURIComponent(id)}`, POLL_MS);
+  const aiAutoReplyEnabled = useAiAutoReplyEnabled();
   const action = useSubmit();
   const reply = useSubmit();
   const [pending, setPending] = useState<ButtonAction | null>(null);
@@ -302,7 +308,7 @@ export function ConversationDetail() {
           <p className="text-sm text-stone-600 tabular-nums">{conversation.customerPhone}</p>
           <div className="mt-2 flex flex-wrap gap-1.5">
             <StatusBadge status={conversation.status} />
-            <HandledByBadge status={conversation.status} staffName={conversation.assignedStaffName} />
+            <HandledByBadge status={conversation.status} staffName={conversation.assignedStaffName} aiAutoReplyEnabled={aiAutoReplyEnabled} />
             {conversation.optedOut && <OptedOutBadge />}
           </div>
         </div>

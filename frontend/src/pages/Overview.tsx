@@ -81,7 +81,7 @@ export function Overview() {
 
       <div className="grid grid-cols-2 gap-4 lg:grid-cols-5">
         <Kpi label="Open conversations" value={summary?.kpis?.openConversations} icon={MessagesSquare} loading={loading} />
-        <Kpi label="Awaiting handover" value={summary?.kpis?.awaitingHandover} icon={Hand} loading={loading} />
+        <Kpi label="Waiting for staff" value={summary?.kpis?.awaitingHandover} icon={Hand} loading={loading} />
         <Kpi label="New leads" value={summary?.kpis?.newLeads} icon={UserPlus} loading={loading} />
         <Kpi label="Upcoming bookings" value={summary?.kpis?.upcomingAppointments} icon={CalendarDays} loading={loading} />
         <Kpi label="Messages today" value={summary?.kpis?.messagesToday} icon={Send} loading={loading} />

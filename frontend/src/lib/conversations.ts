@@ -2,11 +2,11 @@ import type { ConversationEventAction, ConversationMessage, ConversationStatus }
 
 export type Tone = 'ai' | 'staff' | 'waiting' | 'closed';
 
-/** Who is answering this customer right now. */
-export function handledBy(status: string, assignedStaffName: string | null): { label: string; tone: Tone } {
+/** Who is answering this customer right now. With AI auto-reply off, nobody answers an open conversation but staff. */
+export function handledBy(status: string, assignedStaffName: string | null, aiAutoReplyEnabled = true): { label: string; tone: Tone } {
   switch (status) {
     case 'open':
-      return { label: 'AI', tone: 'ai' };
+      return aiAutoReplyEnabled ? { label: 'AI', tone: 'ai' } : { label: 'Waiting for staff', tone: 'waiting' };
     case 'handover_requested':
       return { label: 'Waiting for staff', tone: 'waiting' };
     case 'human_active':

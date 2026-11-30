@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import type { ConversationMessage } from '../src/lib/api.ts';
+import { formatStatus } from '../src/lib/format.ts';
 import { actionErrorMessage, afterReplyAttempt, availableActions, deliveryDisplay, EVENT_LABELS, handledBy, keyForSubmit, newDraftKey, outsideReplyWindow } from '../src/lib/conversations.ts';
 
 const sorted = (s: Set<string>) => [...s].sort();
@@ -28,6 +29,12 @@ describe('handled-by indicator', () => {
     assert.deepEqual(handledBy('human_active', 'Sam'), { label: 'Staff · Sam', tone: 'staff' });
     assert.deepEqual(handledBy('human_active', null), { label: 'Staff', tone: 'staff' });
     assert.deepEqual(handledBy('closed', 'Sam'), { label: 'Closed', tone: 'closed' });
+  });
+
+  it('the "waiting" list filter reads "Waiting for staff", matching the badge; stored statuses read as before (I1)', () => {
+    assert.equal(formatStatus('waiting'), 'Waiting for staff');
+    assert.equal(formatStatus('handover_requested'), 'Handover requested');
+    assert.equal(formatStatus('open'), 'Open');
   });
 });
 

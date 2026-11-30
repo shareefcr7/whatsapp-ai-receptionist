@@ -122,15 +122,17 @@ erDiagram
 | Native Node 24 TypeScript in development | No `ts-node`, `tsx` or `dotenv` needed. Production runs compiled JavaScript from `dist/`. |
 | Server-side sessions, no JWT | Logout and deactivation take effect immediately, and no signing secret is needed. Only a hash of each token is stored. |
 | scrypt from `node:crypto` | A memory-hard password hash with no new dependency. Cost settings are stored with each hash, so they can be raised later. |
-| Profile stored in `business_info` | It is the table the AI will read from, so no migration or second source of truth is needed. Working hours are free text for now. |
-| Dates stored as `timestamptz` | The business timezone is applied at display and booking time. |
+| Profile stored in `business_info` | It is the table the AI will read from, so no migration or second source of truth is needed. Its working hours are free text, for the AI. |
+| Dates stored as `timestamptz` | The business timezone (Asia/Kolkata) is applied at display and booking time. PostgreSQL converts business-local dates and times to instants (`AT TIME ZONE`), and the dashboard formats every time in IST, whatever the device's timezone. |
+| Structured opening hours (Stage 1, `007`) | One range per weekday in `opening_hours`, whole-day `closed_dates`, one `booking_settings` row (buffer). Slots step every 30 minutes from opening time and must end by closing time; bookings at most 14 days ahead. Enforced on the server for booking, rescheduling and confirming. With no hours saved, booking accepts any future time, as before. |
+| Pending, then confirmed | A customer request is saved `pending`: it holds its slot but gets no Calendar event. Staff confirm it, which checks the slot again, creates the event and records `confirmed_by` and `confirmed_at`. The AI never books or confirms. |
 
 ## Known limits to address
 
 - **Login rate limits are in memory.** They reset on restart and assume one API process. Move them to PostgreSQL before running several instances.
 - **Hashing uses memory.** Each password check takes about 134 MB for a moment. Check this against the server size when hosting is chosen.
 - **`/api/health/database` needs a session.** External monitors can only use `/api/health` until a monitoring approach is chosen at deployment.
-- **Working hours are free text.** Booking will need a structured schedule on Day 6.
+- **Two sources of working hours.** Booking uses the structured hours (Opening Hours page); the AI still reads the free-text working hours on Business Information. Keep them the same until the AI text is generated from the structured hours.
 - **Webhook signatures need the raw body.** `express.json()` discards it, so the webhook route must use its own raw parser, mounted before the JSON middleware.
-- **The overlap rule covers staff-assigned bookings only.** If the business books without assigning staff, appointments with no `staff_id` are unchecked and availability logic must cover them.
+- **The database overlap rule covers staff-assigned bookings only.** Bookings without `staff_id` (all staff bookings today) are kept apart by the booking service, which checks overlaps under one global lock.
 - **Personal data.** Messages and phone numbers are stored indefinitely. Deleting a customer cascades to their conversations, messages, leads and appointments, but a retention policy is still to be decided.

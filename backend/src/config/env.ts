@@ -72,6 +72,10 @@ const schema = z
     for (const key of ['DATABASE_URL', 'FRONTEND_URL', 'VERCEL_PROXY_SECRET'] as const) {
       if (!env[key]) ctx.addIssue({ code: 'custom', path: [key], message: 'is required in production' });
     }
+    // With the webhook enabled, only messages for this business's number may be accepted (the filter needs the ID).
+    if (env.WHATSAPP_APP_SECRET && !env.WHATSAPP_PHONE_NUMBER_ID) {
+      ctx.addIssue({ code: 'custom', path: ['WHATSAPP_PHONE_NUMBER_ID'], message: 'is required in production when WHATSAPP_APP_SECRET is set' });
+    }
   });
 
 export type Env = z.infer<typeof schema>;

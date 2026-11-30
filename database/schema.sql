@@ -132,6 +132,8 @@ CREATE TABLE appointments (
   notes                     text,
   reminder_sent_at          timestamptz,
   cancelled_at              timestamptz,
+  confirmed_at              timestamptz,                                         -- 007
+  confirmed_by              uuid REFERENCES staff_users (id) ON DELETE SET NULL, -- 007
   created_at                timestamptz NOT NULL DEFAULT now(),
   updated_at                timestamptz NOT NULL DEFAULT now(),
   CONSTRAINT appointments_valid_time CHECK (ends_at > starts_at),
@@ -280,3 +282,52 @@ CREATE TRIGGER conversation_events_no_delete BEFORE DELETE ON conversation_event
   FOR EACH ROW EXECUTE FUNCTION conversation_events_append_only();
 CREATE TRIGGER conversation_events_no_truncate BEFORE TRUNCATE ON conversation_events
   FOR EACH STATEMENT EXECUTE FUNCTION conversation_events_append_only();
+
+-- 007_business_hours: structured opening hours, closed dates and the booking buffer (times in Asia/Kolkata).
+-- ISO weekday: 1 = Monday ... 7 = Sunday. One range per weekday; a weekday without a row is closed.
+CREATE TABLE opening_hours (
+  weekday     smallint PRIMARY KEY CHECK (weekday BETWEEN 1 AND 7),
+  opens_at    time NOT NULL,
+  closes_at   time NOT NULL,
+  updated_by  uuid REFERENCES staff_users (id) ON DELETE SET NULL,
+  updated_at  timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT opening_hours_valid CHECK (closes_at > opens_at)
+);
+CREATE TABLE closed_dates (
+  day         date PRIMARY KEY,
+  reason      text CHECK (char_length(reason) <= 200),
+  created_by  uuid REFERENCES staff_users (id) ON DELETE SET NULL,
+  created_at  timestamptz NOT NULL DEFAULT now()
+);
+CREATE TABLE booking_settings (
+  id              boolean PRIMARY KEY DEFAULT true CHECK (id),
+  buffer_minutes  integer NOT NULL DEFAULT 0 CHECK (buffer_minutes BETWEEN 0 AND 240),
+  updated_by      uuid REFERENCES staff_users (id) ON DELETE SET NULL,
+  created_at      timestamptz NOT NULL DEFAULT now(),
+  updated_at      timestamptz NOT NULL DEFAULT now()
+);
+INSERT INTO booking_settings DEFAULT VALUES;
+CREATE TRIGGER booking_settings_set_updated_at BEFORE UPDATE ON booking_settings
+  FOR EACH ROW EXECUTE FUNCTION set_updated_at();
+
+-- 008_business_audit_events: append-only record of business-setting changes (no bypass; staff with history cannot be deleted).
+CREATE TABLE business_audit_events (
+  id          uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  staff_id    uuid NOT NULL REFERENCES staff_users (id) ON DELETE RESTRICT,
+  action      text NOT NULL CHECK (action IN ('opening_hours_replaced', 'booking_buffer_changed', 'closed_date_added', 'closed_date_removed')),
+  details     jsonb NOT NULL DEFAULT '{}'::jsonb,
+  created_at  timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX business_audit_events_created_at_idx ON business_audit_events (created_at);
+CREATE INDEX business_audit_events_staff_id_idx ON business_audit_events (staff_id);
+CREATE FUNCTION business_audit_events_append_only() RETURNS trigger AS $$
+BEGIN
+  RAISE EXCEPTION 'business_audit_events is append-only (% refused)', TG_OP;
+END;
+$$ LANGUAGE plpgsql;
+CREATE TRIGGER business_audit_events_no_update BEFORE UPDATE ON business_audit_events
+  FOR EACH ROW EXECUTE FUNCTION business_audit_events_append_only();
+CREATE TRIGGER business_audit_events_no_delete BEFORE DELETE ON business_audit_events
+  FOR EACH ROW EXECUTE FUNCTION business_audit_events_append_only();
+CREATE TRIGGER business_audit_events_no_truncate BEFORE TRUNCATE ON business_audit_events
+  FOR EACH STATEMENT EXECUTE FUNCTION business_audit_events_append_only();

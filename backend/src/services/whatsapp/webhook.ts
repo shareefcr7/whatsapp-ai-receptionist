@@ -1,6 +1,6 @@
 import type { PoolClient } from 'pg';
 import { env } from '../../config/env.ts';
-import { inTransaction } from '../../database/pool.ts';
+import { inTransaction, query } from '../../database/pool.ts';
 
 // The subset of Meta's webhook payload this code reads. Everything else is ignored.
 export interface WaMessage {
@@ -21,16 +21,6 @@ export interface WaStatus {
   errors?: { code?: number; title?: string }[];
   /** Our outbound message ID, sent with the message and echoed back by Meta. */
   biz_opaque_callback_data?: string;
-}
-interface WaValue {
-  metadata?: { phone_number_id?: string };
-  contacts?: { wa_id?: string; profile?: { name?: string } }[];
-  messages?: WaMessage[];
-  statuses?: WaStatus[];
-}
-export interface WebhookPayload {
-  object?: string;
-  entry?: { changes?: { field?: string; value?: WaValue }[] }[];
 }
 
 type Outcome = 'processed' | 'duplicate' | 'ignored' | 'failed';
@@ -55,22 +45,28 @@ export function isOptOut(text: string | null): boolean {
   return OPT_OUT_KEYWORDS.has(text.trim().toLowerCase().replace(/\s+/g, ' ').replace(/[\s.!]+$/, ''));
 }
 
-/** The readable text of a message, or null for media without a caption, locations, stickers and unknown types. */
+/**
+ * The readable text of a message, or null for media without a caption, locations, stickers and unknown types.
+ * Only a string counts: a signed payload of an unexpected shape (e.g. a numeric body) is treated as no text.
+ */
 export function messageText(m: WaMessage): string | null {
-  switch (m.type) {
-    case 'text':
-      return m.text?.body ?? null;
-    case 'button':
-      return m.button?.text ?? null;
-    case 'interactive':
-      return m.interactive?.button_reply?.title ?? m.interactive?.list_reply?.title ?? null;
-    case 'image':
-    case 'video':
-    case 'document':
-      return m[m.type]?.caption ?? null;
-    default:
-      return null;
-  }
+  const text: unknown = (() => {
+    switch (m.type) {
+      case 'text':
+        return m.text?.body;
+      case 'button':
+        return m.button?.text;
+      case 'interactive':
+        return m.interactive?.button_reply?.title ?? m.interactive?.list_reply?.title;
+      case 'image':
+      case 'video':
+      case 'document':
+        return m[m.type]?.caption;
+      default:
+        return null;
+    }
+  })();
+  return typeof text === 'string' ? text : null;
 }
 
 /** The unique (source, external_event_id) key decides: null means Meta already delivered this event. */
@@ -111,8 +107,9 @@ function handleMessage(m: WaMessage, profileName: string | undefined): Promise<{
       await finish(c, eventId, 'failed', 'Sender is not a valid international phone number.');
       return { outcome: 'failed' };
     }
-    const seconds = Number(m.timestamp);
-    const sentAt = Number.isFinite(seconds) && seconds > 0 ? new Date(seconds * 1000) : new Date();
+    const fromMeta = new Date(Number(m.timestamp) * 1000);
+    // Missing, non-numeric or out-of-range (an invalid Date would be a database error on every retry): arrival time.
+    const sentAt = Number(m.timestamp) > 0 && !Number.isNaN(fromMeta.getTime()) ? fromMeta : new Date();
 
     const { rows } = await c.query<{ id: string }>(
       `INSERT INTO customers (phone_number, name) VALUES ($1, $2)
@@ -147,6 +144,8 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
  * Applies one delivery status to its outbound message. Matched by WhatsApp's message ID, or by our own message ID that
  * Meta echoes back (biz_opaque_callback_data), which works even before the send result and its WhatsApp ID are saved.
  * A message whose delivery was 'queued' or 'unknown' takes any status: this is how an unknown send is resolved.
+ * 'failed' overrides 'sent' (Meta can report a failure after accepting a message) but never 'delivered' or 'read':
+ * the customer has the message, so a late failure must not make the dashboard say it was not delivered.
  * Returns whether a message was updated.
  */
 export async function applyStatus(c: PoolClient, s: WaStatus): Promise<boolean> {
@@ -159,15 +158,19 @@ export async function applyStatus(c: PoolClient, s: WaStatus): Promise<boolean> 
     `UPDATE messages SET status = $2, error_message = COALESCE($3, error_message), whatsapp_message_id = COALESCE(whatsapp_message_id, $1)
      WHERE direction = 'outbound'
        AND (whatsapp_message_id = $1 OR (id = $6::uuid AND (whatsapp_message_id IS NULL OR whatsapp_message_id = $1)))
-       AND ($2 = 'failed' OR status IN ('queued', 'unknown') OR array_position($4::text[], status) < $5)`,
+       AND (($2 = 'failed' AND status NOT IN ('delivered', 'read')) OR status IN ('queued', 'unknown') OR array_position($4::text[], status) < $5)`,
     [s.id, s.status, error, STATUS_ORDER, rank + 1, ourId],
   );
   return Boolean(rowCount);
 }
 
+/** Every status this code accepts; a status event's key is status:<WhatsApp message ID>:<status>. */
+const KNOWN_STATUSES = [...STATUS_ORDER, 'failed'];
+const statusEventId = (whatsappMessageId: string, status: string) => `status:${whatsappMessageId}:${status}`;
+
 function handleStatus(s: WaStatus): Promise<Outcome> {
   return inTransaction(async (c) => {
-    const eventId = await recordEvent(c, `status:${s.id}:${s.status}`, `status.${s.status}`, s);
+    const eventId = await recordEvent(c, statusEventId(s.id, s.status), `status.${s.status}`, s);
     if (!eventId) return 'duplicate';
     if (STATUS_ORDER.indexOf(s.status) < 0 && s.status !== 'failed') {
       await finish(c, eventId, 'ignored', 'Unknown status.');
@@ -183,58 +186,118 @@ function handleStatus(s: WaStatus): Promise<Outcome> {
 /**
  * Replays statuses that arrived before their message's WhatsApp ID was saved and carried no callback ID (so nothing
  * matched them then). Called right after a send saves the ID; a status Meta sends later matches directly.
+ * Looks up the exact event keys, so it uses the unique (source, external_event_id) index instead of scanning every
+ * ignored event (unknown statuses are not replayed: applyStatus would refuse them anyway).
  */
 export async function applyLateStatuses(c: PoolClient, whatsappMessageId: string): Promise<void> {
   const { rows } = await c.query<{ id: string; payload: WaStatus }>(
     `SELECT id, payload FROM webhook_events
-     WHERE source = 'whatsapp' AND status = 'ignored' AND event_type LIKE 'status.%' AND payload->>'id' = $1
+     WHERE source = 'whatsapp' AND external_event_id = ANY($1::text[]) AND status = 'ignored'
      ORDER BY received_at, id`,
-    [whatsappMessageId],
+    [KNOWN_STATUSES.map((s) => statusEventId(whatsappMessageId, s))],
   );
   for (const event of rows) if (await applyStatus(c, event.payload)) await finish(c, event.id, 'processed');
 }
 
+// --- Shape checks: the signature proves Meta sent it, not that every field has the documented type.
+type Json = Record<string, unknown>;
+const isObject = (v: unknown): v is Json => typeof v === 'object' && v !== null && !Array.isArray(v);
+const list = (v: unknown): unknown[] => (Array.isArray(v) ? v : []);
+
+/** PostgreSQL text and jsonb cannot hold U+0000, so it is removed from every string (keys included) before saving. */
+function withoutNul(v: unknown): unknown {
+  if (typeof v === 'string') return v.replaceAll('\u0000', '');
+  if (Array.isArray(v)) return v.map(withoutNul);
+  if (isObject(v)) return Object.fromEntries(Object.entries(v).map(([k, x]) => [k.replaceAll('\u0000', ''), withoutNul(x)]));
+  return v;
+}
+
 /**
- * Processes every message and status in a verified webhook. Each item has its own transaction, so a database
- * error rolls back only that item and is thrown: Meta then retries, and items already saved count as duplicates.
+ * SQLSTATEs that mean the item's own data can never be stored, so a retry cannot help. In an item's statements the only
+ * values PostgreSQL parses from Meta's input are text and the jsonb payload (IDs, UUIDs and times are ours or checked
+ * first), so these come from that data: 22P02 JSON the jsonb type refuses (e.g. a lone UTF-16 surrogate), 22P05 an
+ * untranslatable character, 22021 an invalid byte sequence. Everything else, including constraint violations, unknown
+ * database errors and any JavaScript error, is thrown so that Meta retries.
  */
-export async function processWebhook(payload: WebhookPayload): Promise<WebhookOutcome> {
+const PERMANENT_DATA_ERRORS = new Set(['22P02', '22P05', '22021']);
+const permanentDataError = (err: unknown): string | null => {
+  const code = (err as { code?: unknown } | null)?.code;
+  return typeof code === 'string' && PERMANENT_DATA_ERRORS.has(code) ? code : null;
+};
+
+/**
+ * Runs one item. If the database can never store its data, the item (already rolled back) is recorded as a failed
+ * event with no content, so the rest of the delivery proceeds and Meta's retry of it counts as a duplicate. If even
+ * that record cannot be written, the error is thrown and Meta retries the whole delivery.
+ */
+async function storeItem<T extends { outcome: Outcome }>(externalId: string, eventType: string, run: () => Promise<T>): Promise<T | { outcome: 'failed' }> {
+  try {
+    return await run();
+  } catch (err) {
+    const code = permanentDataError(err);
+    if (!code) throw err;
+    await query(
+      `INSERT INTO webhook_events (source, external_event_id, event_type, payload, status, error_message, processed_at)
+       VALUES ('whatsapp', $1, $2, '{"redacted": true}', 'failed', $3, now())
+       ON CONFLICT (source, external_event_id) DO NOTHING`,
+      [externalId, eventType, `The database cannot store this item's data (SQLSTATE ${code}). Its content was not kept.`],
+    );
+    console.warn(`WhatsApp webhook: an item the database cannot store was recorded as failed (SQLSTATE ${code})`); // code only
+    return { outcome: 'failed' };
+  }
+}
+
+/**
+ * Processes every message and status in a verified webhook. Each item has its own transaction. An item whose data the
+ * database can never store is recorded as failed and skipped (storeItem); any other error rolls back only that item
+ * and is thrown: Meta then retries, and items already saved count as duplicates.
+ */
+export async function processWebhook(input: unknown): Promise<WebhookOutcome> {
   const result: WebhookOutcome = { processed: 0, duplicate: 0, ignored: 0, failed: 0, received: [] };
-  if (payload.object !== 'whatsapp_business_account') {
+  const payload = withoutNul(input);
+  if (!isObject(payload) || payload.object !== 'whatsapp_business_account') {
     result.ignored += 1;
     return result;
   }
-  for (const change of (payload.entry ?? []).flatMap((e) => e.changes ?? [])) {
-    const value = change.value;
+  for (const change of list(payload.entry).flatMap((e) => (isObject(e) ? list(e.changes) : []))) {
+    const value = isObject(change) ? change.value : undefined;
+    const phoneNumberId = isObject(value) && isObject(value.metadata) ? value.metadata.phone_number_id : undefined;
     // Other fields (account updates, template reviews) and other phone numbers are not ours to handle.
-    if (change.field !== 'messages' || !value || (env.WHATSAPP_PHONE_NUMBER_ID && value.metadata?.phone_number_id !== env.WHATSAPP_PHONE_NUMBER_ID)) {
+    if (!isObject(change) || change.field !== 'messages' || !isObject(value) || (env.WHATSAPP_PHONE_NUMBER_ID && phoneNumberId !== env.WHATSAPP_PHONE_NUMBER_ID)) {
       // A phone number ID is an identifier, not a secret; logging the received one makes a misconfigured
       // WHATSAPP_PHONE_NUMBER_ID visible. Never the message content.
-      if (change.field === 'messages' && value) {
+      if (isObject(change) && change.field === 'messages' && isObject(value)) {
         console.warn(
-          `WhatsApp webhook: ignored a change for phone_number_id ${JSON.stringify(value.metadata?.phone_number_id ?? null)}: ` +
+          `WhatsApp webhook: ignored a change for phone_number_id ${JSON.stringify(typeof phoneNumberId === 'string' ? phoneNumberId : null)}: ` +
             `it is not the configured WHATSAPP_PHONE_NUMBER_ID (Meta's dashboard Test sends a placeholder ID).`,
         );
       }
       result.ignored += 1;
       continue;
     }
-    const names = new Map((value.contacts ?? []).map((ct) => [ct.wa_id, ct.profile?.name]));
-    for (const m of value.messages ?? []) {
-      if (typeof m?.id !== 'string' || typeof m.from !== 'string' || typeof m.type !== 'string') {
+    const names = new Map(
+      list(value.contacts)
+        .filter(isObject)
+        .map((ct) => [ct.wa_id, isObject(ct.profile) && typeof ct.profile.name === 'string' ? ct.profile.name : undefined]),
+    );
+    for (const item of list(value.messages)) {
+      if (!isObject(item) || typeof item.id !== 'string' || typeof item.from !== 'string' || typeof item.type !== 'string') {
         result.ignored += 1;
         continue;
       }
-      const { outcome, received } = await handleMessage(m, names.get(m.from));
-      result[outcome] += 1;
-      if (received) result.received.push(received);
+      const m = item as unknown as WaMessage;
+      const stored = await storeItem(`message:${m.id}`, `message.${m.type}`, () => handleMessage(m, names.get(m.from)));
+      result[stored.outcome] += 1;
+      if ('received' in stored && stored.received) result.received.push(stored.received);
     }
-    for (const s of value.statuses ?? []) {
-      if (typeof s?.id !== 'string' || typeof s.status !== 'string') {
+    for (const item of list(value.statuses)) {
+      if (!isObject(item) || typeof item.id !== 'string' || typeof item.status !== 'string') {
         result.ignored += 1;
         continue;
       }
-      result[await handleStatus(s)] += 1;
+      const s = item as unknown as WaStatus;
+      const { outcome } = await storeItem(statusEventId(s.id, s.status), `status.${s.status}`, async () => ({ outcome: await handleStatus(s) }));
+      result[outcome] += 1;
     }
   }
   return result;

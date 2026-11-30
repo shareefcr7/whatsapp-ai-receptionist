@@ -11,17 +11,22 @@ import { catalogService } from '../services/catalog/index.ts';
 import { whatsAppService } from '../services/whatsapp/index.ts';
 import { processWebhook } from '../services/whatsapp/webhook.ts';
 import { replyToMessages } from '../services/ai/reply.ts';
-import { changeConversation, conversationService, reactivateCustomer, staffReply } from '../services/conversations/index.ts';
+import { changeConversation, conversationService, reactivateCustomer, staffReply, waitingForStaff } from '../services/conversations/index.ts';
 import type { ConversationAction } from '../services/conversations/index.ts';
 import { integrationStatus } from '../services/integrations.ts';
 import { knowledgeService } from '../services/knowledge/index.ts';
 import { leadService } from '../services/leads/index.ts';
+import { scheduleService } from '../services/schedule/index.ts';
 import {
   APPOINTMENT_STATUSES,
   availabilitySchema,
   bookingSchema,
+  bookingSettingsSchema,
+  closedDateSchema,
+  dayParam,
+  openingHoursSchema,
   rescheduleSchema,
-  CONVERSATION_STATUSES,
+  CONVERSATION_FILTERS,
   entrySchema,
   idParam,
   LEAD_STATUSES,
@@ -69,8 +74,13 @@ export const apiIndex: RequestHandler = (_req, res) => {
       '/api/leads',
       '/api/appointments',
       '/api/appointments/availability',
+      '/api/appointments/:id/confirm',
       '/api/appointments/:id/reschedule',
       '/api/appointments/:id/cancel',
+      '/api/schedule',
+      '/api/schedule/hours',
+      '/api/schedule/settings',
+      '/api/schedule/closed-dates',
       '/api/auth/login',
       '/api/auth/logout',
       '/api/auth/me',
@@ -82,6 +92,8 @@ export const apiIndex: RequestHandler = (_req, res) => {
       '/api/integrations/google/status',
     ],
     integrations: integrationStatus(),
+    // Off: nothing answers customers automatically, so the dashboard shows open conversations as waiting for staff.
+    aiAutoReplyEnabled: env.AI_AUTO_REPLY_ENABLED,
   });
 };
 
@@ -126,7 +138,7 @@ export const databaseHealth: RequestHandler = async (_req, res) => {
   ok(res, { status: 'connected', serverVersion: rows[0]?.version, migrationsApplied: migrations ?? 0, latencyMs });
 };
 
-export const listConversations = listEndpoint(listQuerySchema(CONVERSATION_STATUSES), (q) => conversationService.list(q));
+export const listConversations = listEndpoint(listQuerySchema(CONVERSATION_FILTERS), (q) => conversationService.list(q));
 export const getConversation: RequestHandler = async (req, res) => {
   ok(res, await conversationService.get(idParam.parse(req.params.id)));
 };
@@ -172,9 +184,9 @@ export const listAppointments = listEndpoint(listQuerySchema(APPOINTMENT_STATUSE
 // --- Staff booking. Any signed-in staff member; the AI does not book (it hands booking requests to staff).
 
 export const appointmentAvailability: RequestHandler = async (req, res) => {
-  const { serviceId, from, to } = availabilitySchema.parse(req.query);
+  const { serviceId, ...range } = availabilitySchema.parse(req.query);
   requirePool();
-  ok(res, await bookingService.checkAvailability(serviceId, from, to));
+  ok(res, await bookingService.checkAvailability(serviceId, range));
 };
 
 export const bookAppointment: RequestHandler = async (req, res) => {
@@ -192,6 +204,36 @@ export const rescheduleAppointment: RequestHandler = async (req, res) => {
 
 export const cancelAppointment: RequestHandler = async (req, res) => {
   ok(res, await bookingService.cancel(idParam.parse(req.params.id), staffId(res)));
+};
+
+/** Staff confirmation of a pending request (any signed-in staff member). */
+export const confirmAppointment: RequestHandler = async (req, res) => {
+  ok(res, await bookingService.confirm(idParam.parse(req.params.id), staffId(res)));
+};
+
+// --- Opening hours, closed dates and the booking buffer. Any staff member reads; the routes make writes admin-only.
+
+export const getSchedule: RequestHandler = async (_req, res) => {
+  ok(res, await scheduleService.read());
+};
+
+export const saveOpeningHours: RequestHandler = async (req, res) => {
+  ok(res, await scheduleService.replaceHours(openingHoursSchema.parse(req.body), staffId(res)));
+};
+
+export const saveBookingSettings: RequestHandler = async (req, res) => {
+  ok(res, await scheduleService.setBuffer(bookingSettingsSchema.parse(req.body).bufferMinutes, staffId(res)));
+};
+
+export const addClosedDate: RequestHandler = async (req, res) => {
+  const closed = await scheduleService.addClosedDate(closedDateSchema.parse(req.body), staffId(res));
+  res.status(201);
+  ok(res, closed);
+};
+
+export const removeClosedDate: RequestHandler = async (req, res) => {
+  await scheduleService.removeClosedDate(dayParam.parse(req.params.day), staffId(res));
+  ok(res, null);
 };
 
 export const dashboardSummary: RequestHandler = async (_req, res) => {
@@ -216,7 +258,7 @@ export const dashboardSummary: RequestHandler = async (_req, res) => {
       messagesToday: number;
     }>(`SELECT
       (SELECT count(*)::int FROM conversations WHERE status <> 'closed') AS "openConversations",
-      (SELECT count(*)::int FROM conversations WHERE status = 'handover_requested') AS "awaitingHandover",
+      (SELECT count(*)::int FROM conversations cv WHERE ${waitingForStaff('cv')}) AS "awaitingHandover",
       (SELECT count(*)::int FROM leads WHERE status = 'new') AS "newLeads",
       (SELECT count(*)::int FROM appointments
         WHERE status IN ('pending', 'confirmed') AND starts_at >= now()) AS "upcomingAppointments",

@@ -382,6 +382,49 @@ describe('auto-reply (database)', { skip: !testDatabaseUrl }, () => {
     assert.equal((await conversationOf('+15550002031')).status, 'human_active'); // left as staff set it
   });
 
+  it('an opt-out while Claude is answering stops the send', async (t) => {
+    t.mock.method(console, 'info', () => {});
+    const received = await receive(text('15550002032', 'What are your prices?'));
+    claude = async () => {
+      await q(`UPDATE customers SET opted_out_at = now() WHERE phone_number = '+15550002032'`);
+      return aiSays('Our prices start at 20.');
+    };
+    meta = metaAccepts;
+    assert.deepEqual(await replyToMessages(received), ['opted_out']);
+    assert.equal(metaCalls.length, 0);
+    const cv = await conversationOf('+15550002032');
+    assert.deepEqual((await messagesOf(cv.id)).map((m) => m.direction), ['inbound']); // no reply saved
+    assert.equal(cv.status, 'open');
+  });
+
+  it('a close or a staff assignment while Claude is answering stops the send', async (t) => {
+    t.mock.method(console, 'info', () => {});
+    await q(`DELETE FROM staff_users WHERE email = 'reply-race@example.test'`);
+    const [{ id: staffId }] = await q(`INSERT INTO staff_users (email, full_name) VALUES ('reply-race@example.test', 'Reply Race') RETURNING id`);
+    meta = metaAccepts;
+    try {
+      const cases: [string, string, ReplyOutcomeName, string][] = [
+        ['15550002033', `UPDATE conversations SET status = 'closed', closed_at = now() WHERE id = $1`, 'closed', 'closed'],
+        ['15550002034', `UPDATE conversations SET assigned_staff_id = '${staffId}' WHERE id = $1`, 'staff_managed', 'open'],
+      ];
+      for (const [from, change, expected, status] of cases) {
+        const received = await receive(text(from, 'Hello?'));
+        claude = async () => {
+          await q(change, [received[0]!.conversationId]);
+          return aiSays('Hi!');
+        };
+        assert.deepEqual(await replyToMessages(received), [expected], from);
+        const cv = await conversationOf(`+${from}`);
+        assert.equal(cv.status, status, from);
+        assert.deepEqual((await messagesOf(cv.id)).map((m) => m.direction), ['inbound'], from);
+      }
+      assert.equal(metaCalls.length, 0);
+    } finally {
+      await cleanup(); // the assigned conversation references the staff row
+      await q(`DELETE FROM staff_users WHERE email = 'reply-race@example.test'`);
+    }
+  });
+
   it('a handover request is sent without the marker and moves the conversation to staff', async (t) => {
     t.mock.method(console, 'info', () => {});
     const received = await receive(text('15550002040', 'I want to book'));
@@ -909,6 +952,40 @@ describe('robustness (database)', { skip: !testDatabaseUrl }, () => {
     }
     assert.equal((await conversation('+15550002264')).status, 'closed');
     assert.equal((await conversation('+15550002266')).status, 'human_active');
+  });
+
+  it('M3: an interrupted staff send is marked unknown in the database but never handed to the AI flow', async () => {
+    const [m] = await receive(text('15550002267', 'hello', minutesAgo(10)));
+    const cid = m!.conversationId;
+    const insertStaff = (minutes: number) =>
+      q(`INSERT INTO messages (conversation_id, direction, sender_type, content, status, created_at)
+         VALUES ($1, 'outbound', 'staff', 'Staff reply', 'queued', now() - make_interval(mins => $2)) RETURNING id`, [cid, minutes])
+        .then((rows) => rows[0].id as string);
+    const stuck = await insertStaff(9);
+    const fresh = await insertStaff(0); // a normal in-progress staff send
+    assert.equal(await recoverUnanswered(), 0); // no handover: only AI sends are handed over
+    assert.equal((await messageRow(stuck)).status, 'unknown'); // stored, not just displayed
+    assert.match((await messageRow(stuck)).error_message, /interrupted/);
+    assert.equal((await messageRow(fresh)).status, 'queued');
+    assert.equal((await conversation('+15550002267')).status, 'open');
+    assert.deepEqual(await reasons(cid), []);
+    assert.equal(await recoverUnanswered(), 0); // idempotent
+    assert.equal(claudeCalls.length + metaCalls.length, 0, 'not resent');
+  });
+
+  it('with auto-reply off, a stuck staff send is still marked unknown, but unanswered messages are not handed over', async () => {
+    env.AI_AUTO_REPLY_ENABLED = false;
+    const [m] = await receive(text('15550002268', 'hello', minutesAgo(10)));
+    const stuck = (await q(`INSERT INTO messages (conversation_id, direction, sender_type, content, status, created_at)
+       VALUES ($1, 'outbound', 'staff', 'Staff reply', 'queued', now() - interval '9 minutes') RETURNING id`, [m!.conversationId]))[0].id;
+    const [waiting] = await receive(text('15550002269', 'anyone?', minutesAgo(10))); // unanswered: staff handle it
+    assert.equal(await recoverUnanswered(), 0);
+    assert.equal((await messageRow(stuck)).status, 'unknown'); // stored, not just displayed
+    assert.match((await messageRow(stuck)).error_message, /interrupted/);
+    assert.equal((await conversation('+15550002269')).status, 'open');
+    assert.deepEqual(await reasons(waiting!.conversationId), []);
+    assert.equal(await recoverUnanswered(), 0); // idempotent
+    assert.equal(claudeCalls.length + metaCalls.length, 0);
   });
 
   // --- Step 10.5 M5: a staff hand-back is not undone by recovery
