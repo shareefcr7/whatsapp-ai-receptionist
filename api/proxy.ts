@@ -63,7 +63,16 @@ export async function proxy(request: Request, deps: ProxyDeps = defaults): Promi
     console.error('API proxy: the platform supplied no valid client address');
     return fail(503, 'PROXY_CLIENT_IP_UNAVAILABLE', 'The service is not available.');
   }
-  const { pathname, search } = new URL(request.url);
+  const { pathname, search: rawSearch } = new URL(request.url);
+  // vercel.json's "/api/:path*" rewrite appends ?path=<rest of the path>, which the browser never sent and the backend's
+  // strict query schemas reject. Drop only that exact pair; every other pair keeps its original bytes and order.
+  const rewritten = pathname.startsWith('/api/') ? pathname.slice('/api/'.length) : null;
+  const pairs = rawSearch.slice(1).split('&');
+  const kept = pairs.filter((pair) => {
+    const [entry] = new URLSearchParams(pair);
+    return !(rewritten && entry?.[0] === 'path' && entry[1] === rewritten);
+  });
+  const search = kept.length === pairs.length ? rawSearch : kept.length ? `?${kept.join('&')}` : '';
   if (pathname !== '/api' && !pathname.startsWith('/api/')) return fail(404, 'NOT_FOUND', 'Not found.');
 
   const headers = new Headers();

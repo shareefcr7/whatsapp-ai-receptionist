@@ -124,6 +124,24 @@ describe('API proxy forwarding', () => {
     assert.equal(sent[0]!.init.body, undefined);
   });
 
+  describe('drops the ?path= that the vercel.json "/api/:path*" rewrite appends', () => {
+    const ID = '0b6f3c1e-4a2d-4c8e-9f1a-2b3c4d5e6f70';
+    for (const [name, path, expected] of [
+      ['list query', '/api/leads?page=1&limit=20&path=leads', '/api/leads?page=1&limit=20'],
+      ['no other query: no trailing ?', '/api/appointments?path=appointments', '/api/appointments'],
+      ['nested path', `/api/conversations/${ID}/messages?path=conversations/${ID}/messages`, `/api/conversations/${ID}/messages`],
+      ['nested path, encoded slashes', `/api/conversations/${ID}/messages?path=conversations%2F${ID}%2Fmessages&b=%20`, `/api/conversations/${ID}/messages?b=%20`],
+      ['a user-supplied path that does not match is kept', '/api/leads?path=other', '/api/leads?path=other'],
+      ['other pairs keep their bytes and order', '/api/leads?next=%2Fsettings&a=1&path=leads&a=2', '/api/leads?next=%2Fsettings&a=1&a=2'],
+    ] as const) {
+      it(name, async (t) => {
+        const { deps, sent } = setup(t);
+        await proxy(req(path), deps);
+        assert.equal(sent[0]!.url, `${BACKEND}${expected}`);
+      });
+    }
+  });
+
   it('refuses paths outside /api', async (t) => {
     const { deps, sent } = setup(t);
     assert.equal((await proxy(req('/apiary'), deps)).status, 404);
